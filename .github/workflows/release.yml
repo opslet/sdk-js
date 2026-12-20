@@ -60,7 +60,7 @@ jobs:
             npm init -y >/dev/null
             npm pkg set type=module
             npm install --no-audit --no-fund /dist/*.tgz
-            node --input-type=module <<EOF
+            node --input-type=module <<\EOF
           import * as sdk from "@opslet/sdk";
           import { attachToServer } from "@opslet/sdk/adapters/nodeHttp";
 
@@ -125,9 +125,9 @@ jobs:
             EXTRA_ARGS+=(--tag next)
           fi
           if [[ -n "${NPM_TOKEN}" ]]; then
+            trap 'rm -f "${RUNNER_TEMP}/.npmrc"' EXIT
             printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > "${RUNNER_TEMP}/.npmrc"
             NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc" npm publish "${TGZ}" "${EXTRA_ARGS[@]}"
-            rm -f "${RUNNER_TEMP}/.npmrc"
           else
             npm publish "${TGZ}" "${EXTRA_ARGS[@]}"
           fi

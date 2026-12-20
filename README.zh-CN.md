@@ -20,6 +20,7 @@
 
 ## 环境要求
 
+- **opslet 协议**：线协议 v1（`PROTO_VER = 1`，兼容 `opslet >= 0.1.0`）
 - **Node.js**：`>= 20.0.0`（纯 ESM，不支持 CommonJS `require`）
 - **必选依赖**：`ws`（`^8.18.0`）
 - **可选依赖**：`mqtt`（`>= 5.0.0`，可选 `peerDependencies`，仅使用 `MqttBridge` 时需要）

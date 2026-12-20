@@ -86,17 +86,17 @@ jobs:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           npm --version
-          TGZ=$(ls release-assets/*.tgz | head -n 1)
-          EXTRA_ARGS="--provenance --access public"
+          TGZ=$(realpath release-assets/*.tgz | head -n 1)
+          EXTRA_ARGS=(--provenance --access public)
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
-            EXTRA_ARGS="${EXTRA_ARGS} --tag next"
+            EXTRA_ARGS+=(--tag next)
           fi
           if [[ -n "${NPM_TOKEN}" ]]; then
             printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > "${RUNNER_TEMP}/.npmrc"
-            NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc" npm publish "${TGZ}" ${EXTRA_ARGS}
+            NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc" npm publish "${TGZ}" "${EXTRA_ARGS[@]}"
             rm -f "${RUNNER_TEMP}/.npmrc"
           else
-            npm publish "${TGZ}" ${EXTRA_ARGS}
+            npm publish "${TGZ}" "${EXTRA_ARGS[@]}"
           fi
 
   publish-release:

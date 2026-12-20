@@ -1,0 +1,12 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+npm-debug.log*
+
+# Runtime temp files & editor junk
+*.opslet.*.tmp
+.opslet_scr_*
+.DS_Store
+*.swp
+*~

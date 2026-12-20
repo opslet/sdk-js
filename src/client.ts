@@ -1,0 +1,987 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 ZhangTianJie <ztj1993@gmail.com>
+
+import type http from "node:http";
+import WebSocket, { type RawData } from "ws";
+
+import { DirectHttpTransport } from "./httpTransport.js";
+import { logDebug, logWarn, type OpsletLogger } from "./logger.js";
+import { type PendingRpc, StreamMux } from "./mux.js";
+import {
+  decodeFrameOne,
+  encodeFrame,
+  ErrorCode,
+  type Frame,
+  type FrameInput,
+  makeEventEnvelope,
+  makeReqEnvelope,
+  OpsletError,
+  parseEnvelope,
+  serializeEnvelope,
+  type Envelope,
+} from "./protocol.js";
+import {
+  buildExecRunPayload,
+  type ByteRangeOption,
+  type ExecLogOptions,
+  type ExecOptions,
+  type ExecResult,
+  formatByteRange,
+  type GetFileOptions,
+  normalizeExecLogOptions,
+  normalizeExecOptions,
+  type OutputCallback,
+  type OutputChunk,
+  type PutFileOptions,
+  RemoteTask,
+  spawnStreamTask,
+} from "./remoteTask.js";
+import { HANDSHAKE_TIMEOUT_MS, monoMs, peekRecord, RecType, SecSession } from "./sec.js";
+import { buildNodeTlsOptions, type TlsOptions } from "./tls.js";
+import {
+  DEFAULT_STREAM_CHUNK_SIZE,
+  type FileSource,
+  type FileTarget,
+  type FileTransferResult,
+  getFileViaStream,
+  normalizeChunkSize,
+  type ProgressCallback,
+  putFileViaStream,
+} from "./xfer.js";
+
+export {
+  buildExecRunPayload,
+  formatByteRange,
+  normalizeExecLogOptions,
+  normalizeExecOptions,
+  RemoteTask,
+  spawnStreamTask,
+  type ByteRangeOption,
+  type ExecLogOptions,
+  type ExecOptions,
+  type ExecResult,
+  type GetFileOptions,
+  type OutputCallback,
+  type OutputChunk,
+  type PendingRpc,
+  type PutFileOptions,
+};
+
+export type DirectTransportMode = "auto" | "http" | "ws";
+
+export interface DirectClientOptions {
+  transport?: DirectTransportMode;
+  timeoutMs?: number;
+  tls?: TlsOptions;
+  logger?: OpsletLogger;
+  /** Optional WebSocket ping keepalive interval in ms (0 disables keepalive). */
+  wsPingIntervalMs?: number;
+  /** Optional callback invoked when an active WebSocket connection drops unexpectedly. */
+  onDisconnect?: (reason: string) => void;
+}
+
+function buildWsUrl(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  if (u.protocol === "http:") u.protocol = "ws:";
+  else if (u.protocol === "https:") u.protocol = "wss:";
+  else if (u.protocol !== "ws:" && u.protocol !== "wss:") {
+    throw new Error(`unsupported URL scheme: ${baseUrl}`);
+  }
+  const p = u.pathname.replace(/\/+$/, "");
+  u.pathname = p.endsWith("/v1/ws") ? p : `${p}/v1/ws`;
+  return u.toString();
+}
+
+function rawDataToBuffer(data: RawData): Buffer {
+  if (Buffer.isBuffer(data)) return data;
+  if (Array.isArray(data)) return Buffer.concat(data);
+  return Buffer.from(data);
+}
+
+export class DirectClient {
+  public readonly url: string;
+  public readonly requestedTransport: DirectTransportMode;
+  public readonly timeoutMs: number;
+  private readonly secretToken: string;
+  private readonly tlsOpts: Record<string, unknown>;
+  private readonly logger?: OpsletLogger;
+  private readonly wsPingIntervalMs: number;
+  private readonly onDisconnectCb?: (reason: string) => void;
+  private readonly httpTransport: DirectHttpTransport;
+
+  private activeTransportMode?: "http" | "ws";
+  private connectPromise?: Promise<void>;
+  private connectGen = 0;
+  private ws?: WebSocket;
+  private wsSec?: SecSession;
+  private wsPingTimer?: ReturnType<typeof setInterval>;
+  private readonly httpTasks = new Set<RemoteTask>();
+  private readonly mux = new StreamMux({
+    onFailAll: (_err, reason) => {
+      for (const task of this.httpTasks) {
+        task.onDisconnect(reason);
+      }
+      this.httpTasks.clear();
+    },
+  });
+  private dispatchChain: Promise<void> = Promise.resolve();
+  private wsSendChain: Promise<void> = Promise.resolve();
+
+  private get pendingRpcs() {
+    return this.mux.pendingRpcs;
+  }
+
+  private get streamTasks() {
+    return this.mux.streamTasks;
+  }
+
+  private get streamSenders() {
+    return this.mux.streamSenders;
+  }
+
+  private get streamReceivers() {
+    return this.mux.streamReceivers;
+  }
+
+  private get earlyFrames() {
+    return this.mux.earlyFrames;
+  }
+
+  private get earlyEvents() {
+    return this.mux.earlyEvents;
+  }
+
+  constructor(url: string, token: string, options: DirectClientOptions = {}) {
+    if (!token) {
+      throw new OpsletError(ErrorCode.BAD_REQUEST, "authentication token is required");
+    }
+    this.url = url;
+    this.secretToken = token;
+    this.requestedTransport = options.transport ?? "auto";
+    this.timeoutMs = options.timeoutMs ?? 30000;
+    this.tlsOpts = buildNodeTlsOptions(options.tls);
+    this.logger = options.logger;
+    this.wsPingIntervalMs =
+      options.wsPingIntervalMs !== undefined && Number.isFinite(options.wsPingIntervalMs)
+        ? Math.max(0, Math.trunc(options.wsPingIntervalMs))
+        : 0;
+    this.onDisconnectCb = options.onDisconnect;
+    this.httpTransport = new DirectHttpTransport({
+      getToken: () => this.secretToken,
+      defaultTimeoutMs: this.timeoutMs,
+      tlsOpts: this.tlsOpts,
+    });
+  }
+
+  get activeTransport(): "http" | "ws" | undefined {
+    return this.activeTransportMode;
+  }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      url: this.url,
+      requestedTransport: this.requestedTransport,
+      activeTransport: this.activeTransportMode,
+      timeoutMs: this.timeoutMs,
+    };
+  }
+
+  private stopWsKeepalive(): void {
+    if (this.wsPingTimer) {
+      clearInterval(this.wsPingTimer);
+      this.wsPingTimer = undefined;
+    }
+  }
+
+  private startWsKeepalive(ws: WebSocket): void {
+    this.stopWsKeepalive();
+    if (this.wsPingIntervalMs <= 0) {
+      return;
+    }
+    let awaitingPong = false;
+    ws.on("pong", () => {
+      awaitingPong = false;
+    });
+    this.wsPingTimer = setInterval(() => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        this.stopWsKeepalive();
+        return;
+      }
+      if (awaitingPong) {
+        logWarn(this.logger, "WS keepalive pong timeout; terminating connection", { url: this.url });
+        this.stopWsKeepalive();
+        ws.terminate();
+        return;
+      }
+      awaitingPong = true;
+      try {
+        ws.ping();
+      } catch (err) {
+        logWarn(this.logger, "WS keepalive ping failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        this.stopWsKeepalive();
+        ws.terminate();
+      }
+    }, this.wsPingIntervalMs);
+    if (typeof this.wsPingTimer.unref === "function") {
+      this.wsPingTimer.unref();
+    }
+  }
+
+  private notifyDisconnect(reason: string): void {
+    if (!this.onDisconnectCb) return;
+    try {
+      this.onDisconnectCb(reason);
+    } catch (err) {
+      logWarn(this.logger, "DirectClient onDisconnect callback threw", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async performWsHandshake(ws: WebSocket): Promise<SecSession> {
+    const sec = new SecSession({ isAgent: false });
+    const initPkt = sec.buildInit(this.secretToken, "ws-dir:c2a", "");
+    const hsTimeoutMs = Math.min(this.timeoutMs, HANDSHAKE_TIMEOUT_MS);
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const doneOk = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const doneErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onMessage = (data: RawData, isBinary: boolean) => {
+        if (!isBinary) {
+          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "WS handshake rejected non-binary frame"));
+          return;
+        }
+        const buf = rawDataToBuffer(data);
+        if (!sec.handleResp(this.secretToken, "ws-dir:a2c", "ws-dir", buf)) {
+          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized"));
+          return;
+        }
+        doneOk();
+      };
+      const onClose = (code: number) => {
+        if (code === 4401) {
+          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized"));
+        } else {
+          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake closed (${code})`));
+        }
+      };
+      const onError = (err: Error) => {
+        doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake error: ${err.message}`));
+      };
+      const timer = setTimeout(() => {
+        doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "WS handshake timed out"));
+      }, hsTimeoutMs);
+      const cleanup = () => {
+        clearTimeout(timer);
+        ws.off("message", onMessage);
+        ws.off("close", onClose);
+        ws.off("error", onError);
+      };
+      ws.on("message", onMessage);
+      ws.once("close", onClose);
+      ws.once("error", onError);
+      ws.send(initPkt, { binary: true }, (err) => {
+        if (err) {
+          doneErr(
+            new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake send failed: ${err.message}`),
+          );
+        }
+      });
+    });
+
+    return sec;
+  }
+
+  async connect(): Promise<void> {
+    if (this.activeTransportMode) {
+      return;
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+    const gen = this.connectGen;
+    const pending = this.doConnect(gen).finally(() => {
+      if (this.connectPromise === pending) {
+        this.connectPromise = undefined;
+      }
+    });
+    this.connectPromise = pending;
+    return pending;
+  }
+
+  private async doConnect(gen: number, forceWs = false): Promise<void> {
+    if (this.activeTransportMode && (!forceWs || this.activeTransportMode === "ws")) {
+      return;
+    }
+    const u = new URL(this.url);
+    let want: DirectTransportMode = forceWs ? "ws" : this.requestedTransport;
+    if (want === "auto" && (u.protocol === "ws:" || u.protocol === "wss:")) {
+      want = "ws";
+    }
+
+    if (want === "ws" || want === "auto") {
+      const wsUrl = buildWsUrl(this.url);
+      try {
+        const ws = await new Promise<WebSocket>((resolve, reject) => {
+          const isWss = wsUrl.startsWith("wss://");
+          const sock = new WebSocket(wsUrl, {
+            handshakeTimeout: Math.min(this.timeoutMs, 10000),
+            maxPayload: 2 * 1024 * 1024,
+            ...(isWss ? this.tlsOpts : {}),
+          });
+          const onOpen = () => {
+            cleanup();
+            resolve(sock);
+          };
+          const onUnexpected = (_req: unknown, res: http.IncomingMessage) => {
+            cleanup();
+            sock.on("error", () => {});
+            res.resume();
+            sock.terminate();
+            if (res.statusCode === 401 && want === "ws") {
+              reject(new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized"));
+            } else {
+              reject(new Error(`WS handshake failed with HTTP ${res.statusCode}`));
+            }
+          };
+          const onError = (err: Error) => {
+            cleanup();
+            sock.on("error", () => {});
+            sock.terminate();
+            reject(err);
+          };
+          const cleanup = () => {
+            sock.off("open", onOpen);
+            sock.off("unexpected-response", onUnexpected);
+            sock.off("error", onError);
+          };
+          sock.once("open", onOpen);
+          sock.once("unexpected-response", onUnexpected);
+          sock.once("error", onError);
+        });
+        if (this.connectGen !== gen) {
+          ws.on("error", () => {});
+          ws.terminate();
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
+        }
+        let sec: SecSession;
+        try {
+          sec = await this.performWsHandshake(ws);
+        } catch (hsErr) {
+          ws.on("error", () => {});
+          ws.terminate();
+          throw hsErr;
+        }
+        if (this.connectGen !== gen) {
+          ws.on("error", () => {});
+          ws.terminate();
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
+        }
+        this.ws = ws;
+        this.wsSec = sec;
+        this.activeTransportMode = "ws";
+        this.attachWsHandlers(ws);
+        this.startWsKeepalive(ws);
+        return;
+      } catch (err) {
+        if (
+          err instanceof OpsletError &&
+          (err.code === ErrorCode.UNAUTHORIZED || this.connectGen !== gen)
+        ) {
+          throw err;
+        }
+        if (want === "ws") {
+          throw err;
+        }
+        logDebug(this.logger, "WS auto-connect failed, falling back to HTTP", {
+          url: this.url,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (this.connectGen !== gen) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
+    }
+    this.httpTransport.setBaseUrl(this.url);
+    this.activeTransportMode = "http";
+  }
+
+  private attachWsHandlers(ws: WebSocket): void {
+    ws.on("message", (data: RawData, isBinary: boolean) => {
+      const buf = rawDataToBuffer(data);
+      this.dispatchChain = this.dispatchChain
+        .then(async () => {
+          if (this.ws !== ws || !this.wsSec) return;
+          if (!isBinary) {
+            ws.close(4401, "binary required");
+            return;
+          }
+          const rec = peekRecord(buf);
+          if (
+            this.wsSec.hsInFlight &&
+            monoMs() - this.wsSec.hsStartedMs >= HANDSHAKE_TIMEOUT_MS
+          ) {
+            this.wsSec.hsInFlight = false;
+          }
+          if (rec && rec.flags === RecType.AUTH_RESP && this.wsSec.hsInFlight) {
+            if (!this.wsSec.handleResp(this.secretToken, "ws-dir:a2c", "ws-dir", buf)) {
+              ws.close(4401, "invalid rekey response");
+            }
+            return;
+          }
+          const unwrapped = this.wsSec.unwrapData("ws-dir:a2c", buf);
+          if (unwrapped.status !== "ok") {
+            logDebug(this.logger, "dropped invalid WS security record", {
+              status: unwrapped.status,
+            });
+            return;
+          }
+          if (unwrapped.flags === RecType.DATA_FRAME) {
+            try {
+              const frame = decodeFrameOne(unwrapped.payload);
+              await this.dispatchFrame(frame);
+            } catch (err) {
+              logDebug(this.logger, "ignored malformed WS binary frame", {
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          } else if (unwrapped.flags === RecType.DATA_CTRL) {
+            try {
+              const env = parseEnvelope(unwrapped.payload.toString("utf8"));
+              await this.handleEnvelope(env);
+            } catch (err) {
+              logDebug(this.logger, "ignored malformed WS JSON envelope", {
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+        })
+        .catch((err) => {
+          logWarn(this.logger, "unexpected error in WS dispatch loop", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    });
+
+    ws.on("close", () => {
+      if (this.ws !== ws) return;
+      this.stopWsKeepalive();
+      this.ws = undefined;
+      this.wsSec = undefined;
+      if (this.activeTransportMode === "ws") {
+        this.activeTransportMode = undefined;
+      }
+      const reason = "websocket closed";
+      this.failAllPending(reason);
+      this.notifyDisconnect(reason);
+    });
+
+    ws.on("error", (err) => {
+      if (this.ws !== ws) return;
+      this.stopWsKeepalive();
+      this.ws = undefined;
+      this.wsSec = undefined;
+      if (this.activeTransportMode === "ws") {
+        this.activeTransportMode = undefined;
+      }
+      const reason = `websocket error: ${err.message}`;
+      logWarn(this.logger, reason, { url: this.url });
+      this.failAllPending(reason);
+      this.notifyDisconnect(reason);
+    });
+  }
+
+  async close(): Promise<void> {
+    this.connectGen += 1;
+    this.connectPromise = undefined;
+    this.stopWsKeepalive();
+    const sock = this.ws;
+    this.ws = undefined;
+    this.wsSec = undefined;
+    this.activeTransportMode = undefined;
+    this.httpTransport.close();
+    this.failAllPending("client closed");
+    if (sock) {
+      await new Promise<void>((resolve) => {
+        if (sock.readyState === WebSocket.CLOSED) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          sock.off("close", finish);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          sock.terminate();
+          finish();
+        }, 500);
+        sock.once("close", finish);
+        sock.close();
+      });
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
+  private failAllPending(reason: string): void {
+    this.mux.failAll(reason);
+  }
+
+  private enqueueWsSend(fn: () => Promise<void>): Promise<void> {
+    const next = this.wsSendChain.then(fn);
+    this.wsSendChain = next.catch(() => {});
+    return next;
+  }
+
+  private async maybeStartWsRekey(ws: WebSocket, wsSec: SecSession): Promise<void> {
+    if (this.ws !== ws || this.wsSec !== wsSec || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const now = monoMs();
+    if (wsSec.hsInFlight && now - wsSec.hsStartedMs >= HANDSHAKE_TIMEOUT_MS) {
+      wsSec.hsInFlight = false;
+    }
+    if (wsSec.hsInFlight) {
+      return;
+    }
+    const initPkt = wsSec.buildInit(this.secretToken, "ws-dir:c2a", "", now);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.send(initPkt, { binary: true }, (err) => (err ? reject(err) : resolve()));
+      });
+    } catch {
+      wsSec.hsInFlight = false;
+    }
+  }
+
+  private async wsSendText(text: string): Promise<void> {
+    return this.enqueueWsSend(async () => {
+      const ws = this.ws;
+      const wsSec = this.wsSec;
+      if (!ws || !wsSec || ws.readyState !== WebSocket.OPEN) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "websocket not connected");
+      }
+      const { pkt, needRekey } = wsSec.wrapData(
+        RecType.DATA_CTRL,
+        "ws-dir:c2a",
+        Buffer.from(text, "utf8"),
+      );
+      await new Promise<void>((resolve, reject) => {
+        ws.send(pkt, { binary: true }, (err) => (err ? reject(err) : resolve()));
+      });
+      if (needRekey) {
+        await this.maybeStartWsRekey(ws, wsSec);
+      }
+    });
+  }
+
+  private async wsSendFrame(frame: FrameInput): Promise<void> {
+    const encoded = encodeFrame(frame);
+    return this.enqueueWsSend(async () => {
+      const ws = this.ws;
+      const wsSec = this.wsSec;
+      if (!ws || !wsSec || ws.readyState !== WebSocket.OPEN) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "websocket not connected");
+      }
+      const { pkt, needRekey } = wsSec.wrapData(RecType.DATA_FRAME, "ws-dir:c2a", encoded);
+      await new Promise<void>((resolve, reject) => {
+        ws.send(pkt, { binary: true }, (err) => (err ? reject(err) : resolve()));
+      });
+      if (needRekey) {
+        await this.maybeStartWsRekey(ws, wsSec);
+      }
+    });
+  }
+
+  private async sendControlEvent(op: string, data: Record<string, unknown>): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "WebSocket not connected", op);
+    }
+    const env = makeEventEnvelope(op, data);
+    await this.wsSendText(serializeEnvelope(env));
+  }
+
+  private async sendFileAbort(
+    xferId: string,
+    streamId: number,
+    reason: string,
+    resumeId?: string,
+  ): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      xfer_id: xferId,
+      stream_id: streamId,
+      reason: (reason || "transfer aborted").slice(0, 200),
+    };
+    if (resumeId) {
+      payload.resume_id = resumeId;
+    }
+    const env = makeEventEnvelope("file.abort", payload);
+    try {
+      await this.wsSendText(serializeEnvelope(env));
+    } catch {
+      // best-effort abort notification
+    }
+  }
+
+  private async handleEnvelope(env: Envelope): Promise<void> {
+    await this.mux.handleEnvelope(env);
+  }
+
+  private async dispatchFrame(frame: Frame): Promise<void> {
+    await this.mux.dispatchFrame(frame);
+  }
+
+  private async flushEarly(streamId: number): Promise<void> {
+    await this.mux.flushEarly(streamId);
+  }
+
+  async rpc(
+    op: string,
+    data: Record<string, unknown> = {},
+    opts: { timeoutMs?: number; onReply?: (data: Record<string, unknown>) => void } = {},
+  ): Promise<Record<string, unknown>> {
+    await this.connect();
+    const effTimeout = opts.timeoutMs ?? this.timeoutMs;
+    const env = makeReqEnvelope(op, data);
+
+    if (this.activeTransportMode === "http") {
+      const resp = await this.httpTransport.requestText(`${this.httpTransport.baseUrl}/v1/rpc`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: serializeEnvelope(env),
+        timeoutMs: effTimeout,
+        timeoutMsg: `RPC '${op}' timed out`,
+        op,
+      });
+      let respEnv: Envelope;
+      try {
+        respEnv = parseEnvelope(resp.text);
+      } catch {
+        if (resp.status === 401) {
+          throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op);
+        }
+        throw new OpsletError(
+          ErrorCode.INTERNAL_ERROR,
+          `HTTP ${resp.status}: ${resp.text.slice(0, 200)}`,
+          op,
+        );
+      }
+      if (respEnv.err) {
+        throw new OpsletError(respEnv.err.code, respEnv.err.msg, respEnv.op);
+      }
+      const out = respEnv.data ?? {};
+      if (opts.onReply) {
+        opts.onReply(out);
+      }
+      return out;
+    }
+
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(env.id);
+        reject(new OpsletError(ErrorCode.TIMEOUT, `RPC '${op}' timed out`, op));
+      }, effTimeout);
+
+      this.pendingRpcs.set(env.id, {
+        resolve: (d) => {
+          clearTimeout(timer);
+          resolve(d);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+        onReply: opts.onReply,
+      });
+
+      this.wsSendText(serializeEnvelope(env)).catch((err) => {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(env.id);
+        reject(err);
+      });
+    });
+  }
+
+  async info(): Promise<Record<string, unknown>> {
+    return this.rpc("sys.info", {});
+  }
+
+  async ping(): Promise<Record<string, unknown>> {
+    return this.rpc("sys.ping", {});
+  }
+
+  async execLog(taskId: string, options: ExecLogOptions = {}): Promise<Record<string, unknown>> {
+    if (!taskId) {
+      throw new OpsletError(ErrorCode.BAD_REQUEST, "taskId is required", "exec.log");
+    }
+    const { offset, limit } = normalizeExecLogOptions(options);
+    await this.connect();
+    if (this.activeTransportMode === "http") {
+      return this.httpTransport.fetchLog(taskId, offset, limit);
+    }
+    return this.rpc("exec.log", { task_id: taskId, offset, limit });
+  }
+
+  async exec(cmdOrOpts: string | ExecOptions): Promise<ExecResult> {
+    await this.connect();
+    const opts = normalizeExecOptions(cmdOrOpts);
+    if (!opts.cmd && !opts.script) {
+      throw new OpsletError(ErrorCode.BAD_REQUEST, "cmd or script is required", "exec.run");
+    }
+
+    if (this.activeTransportMode === "http" && !opts.onStdout && !opts.onStderr) {
+      const payload = buildExecRunPayload(opts, false, true);
+      const rpcTimeout = Math.max(this.timeoutMs, (opts.timeoutMs ?? 60000) + 10000);
+      const data = await this.rpc("exec.run", payload, { timeoutMs: rpcTimeout });
+      const captureOutput = opts.captureOutput ?? true;
+      let stdout = captureOutput ? String(data.stdout ?? "") : "";
+      let stderr = captureOutput ? String(data.stderr ?? "") : "";
+      let truncated = Boolean(data.truncated);
+      if (captureOutput && opts.maxOutputBytes !== undefined && Number.isFinite(opts.maxOutputBytes)) {
+        const cap = Math.max(0, Math.trunc(opts.maxOutputBytes));
+        const outBuf = Buffer.from(stdout, "utf8");
+        const errBuf = Buffer.from(stderr, "utf8");
+        if (outBuf.length + errBuf.length > cap) {
+          truncated = true;
+          const outTake = Math.min(outBuf.length, cap);
+          const errTake = Math.min(errBuf.length, cap - outTake);
+          stdout = outBuf.subarray(0, outTake).toString("utf8");
+          stderr = errBuf.subarray(0, errTake).toString("utf8");
+        }
+      }
+      return {
+        taskId: String(data.task_id ?? ""),
+        exitCode: typeof data.exit_code === "number" ? data.exit_code : -1,
+        reason: String(data.reason ?? "ok"),
+        stdout,
+        stderr,
+        truncated,
+        durationMs: typeof data.duration_ms === "number" ? data.duration_ms : undefined,
+      };
+    }
+
+    const task = await this.spawn({
+      ...opts,
+      stdinEof: opts.stdinEof ?? true,
+    });
+    return task.wait();
+  }
+
+  async spawn(cmdOrOpts: string | ExecOptions): Promise<RemoteTask> {
+    await this.connect();
+    const opts = normalizeExecOptions(cmdOrOpts);
+    if (!opts.cmd && !opts.script) {
+      throw new OpsletError(ErrorCode.BAD_REQUEST, "cmd or script is required", "exec.run");
+    }
+
+    if (this.activeTransportMode === "http") {
+      const payload = buildExecRunPayload(opts, true, false);
+      const data = await this.rpc("exec.run", payload);
+      const task = new RemoteTask({
+        taskId: String(data.task_id),
+        streamId: Number(data.stream_id),
+        rpcFn: (op, d) => this.rpc(op, d),
+        onStdout: opts.onStdout,
+        onStderr: opts.onStderr,
+        expectEofFrame: false,
+        captureOutput: opts.captureOutput,
+        maxOutputBytes: opts.maxOutputBytes,
+        onCleanup: () => {
+          this.httpTasks.delete(task);
+        },
+      });
+      this.httpTasks.add(task);
+      task.startHttpLogPoller((id, off, lim, sig) =>
+        this.httpTransport.fetchLog(id, off, lim, sig),
+      );
+      return task;
+    }
+
+    return spawnStreamTask(opts, {
+      mux: this.mux,
+      rpc: (op, d, rpcOpts) => this.rpc(op, d, rpcOpts),
+      sendStdinFrameFn: (f) => this.wsSendFrame(f),
+    });
+  }
+
+  async putFile(
+    localSrc: FileSource,
+    remotePath: string,
+    options: PutFileOptions = {},
+  ): Promise<FileTransferResult> {
+    await this.connect();
+    const chunkSize = normalizeChunkSize(options.chunkSize, DEFAULT_STREAM_CHUNK_SIZE);
+    const overwrite = options.overwrite ?? true;
+
+    if (this.activeTransportMode === "http") {
+      return this.httpTransport.putFile(localSrc, remotePath, {
+        mode: options.mode,
+        overwrite,
+        segmentSize: options.segmentSize,
+        resumeId: options.resumeId,
+        timeoutMs: options.timeoutMs,
+        onProgress: options.onProgress,
+      });
+    }
+    return this.putFileWs(localSrc, remotePath, {
+      mode: options.mode,
+      overwrite,
+      chunkSize,
+      segmentSize: options.segmentSize,
+      window: options.window,
+      resumeId: options.resumeId,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+    });
+  }
+
+  private async ensureWsConnectedForResume(): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.activeTransportMode === "ws") {
+      return;
+    }
+    if (this.connectPromise) {
+      await this.connectPromise;
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && this.activeTransportMode === "ws") {
+        return;
+      }
+    }
+    const gen = this.connectGen;
+    const pending = this.doConnect(gen, true).finally(() => {
+      if (this.connectPromise === pending) {
+        this.connectPromise = undefined;
+      }
+    });
+    this.connectPromise = pending;
+    await pending;
+    if (this.activeTransportMode !== "ws" || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "WebSocket not connected");
+    }
+  }
+
+  private async putFileWs(
+    localSrc: FileSource,
+    remotePath: string,
+    opts: {
+      mode?: number;
+      overwrite: boolean;
+      chunkSize: number;
+      segmentSize?: number;
+      window?: number;
+      resumeId?: string;
+      timeoutMs?: number;
+      onProgress?: ProgressCallback;
+    },
+  ): Promise<FileTransferResult> {
+    const ackTimeoutMs = opts.timeoutMs ?? Math.max(this.timeoutMs, 30000);
+    return putFileViaStream(
+      localSrc,
+      remotePath,
+      {
+        mode: opts.mode,
+        overwrite: opts.overwrite,
+        chunkSize: opts.chunkSize,
+        segmentSize: opts.segmentSize,
+        window: opts.window,
+        resumeId: opts.resumeId,
+        ackTimeoutMs,
+        onProgress: opts.onProgress,
+      },
+      {
+        mux: this.mux,
+        rpc: (op, d, rpcOpts) => this.rpc(op, d, rpcOpts),
+        sendFrame: (f) => this.wsSendFrame(f),
+        sendEvent: (op, d) => this.sendControlEvent(op, d),
+        sendFileAbort: (xferId, streamId, reason, rid) =>
+          this.sendFileAbort(xferId, streamId, reason, rid),
+        ensureConnected: () => this.ensureWsConnectedForResume(),
+      },
+    );
+  }
+
+  async getFile(
+    remotePath: string,
+    localDst: FileTarget,
+    options: GetFileOptions = {},
+  ): Promise<FileTransferResult> {
+    const rangeHeader = options.range !== undefined ? formatByteRange(options.range) : undefined;
+    await this.connect();
+    const chunkSize = normalizeChunkSize(options.chunkSize, DEFAULT_STREAM_CHUNK_SIZE);
+
+    if (this.activeTransportMode === "http") {
+      return this.httpTransport.getFile(
+        remotePath,
+        localDst,
+        options.onProgress,
+        options.timeoutMs,
+        rangeHeader,
+      );
+    }
+    if (rangeHeader !== undefined) {
+      throw new OpsletError(
+        ErrorCode.NOT_SUPPORTED,
+        "byte range download is only supported over HTTP transport",
+        "file.get",
+      );
+    }
+    return this.getFileWs(
+      remotePath,
+      localDst,
+      chunkSize,
+      options.segmentSize,
+      options.window,
+      options.onProgress,
+      options.timeoutMs,
+    );
+  }
+
+  private async getFileWs(
+    remotePath: string,
+    localDst: FileTarget,
+    chunkSize: number,
+    segmentSize: number | undefined,
+    window: number | undefined,
+    onProgress?: ProgressCallback,
+    timeoutMs?: number,
+  ): Promise<FileTransferResult> {
+    const idleTimeoutMs = timeoutMs ?? Math.max(this.timeoutMs, 30000);
+    return getFileViaStream(
+      remotePath,
+      localDst,
+      { chunkSize, segmentSize, window, idleTimeoutMs, onProgress },
+      {
+        mux: this.mux,
+        rpc: (op, d, rpcOpts) => this.rpc(op, d, rpcOpts),
+        sendAck: (f) => this.wsSendFrame(f),
+        sendEvent: (op, d) => this.sendControlEvent(op, d),
+        sendFileAbort: (xferId, streamId, reason, rid) =>
+          this.sendFileAbort(xferId, streamId, reason, rid),
+        ensureConnected: () => this.ensureWsConnectedForResume(),
+      },
+    );
+  }
+}

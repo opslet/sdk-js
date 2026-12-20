@@ -1,0 +1,1032 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 ZhangTianJie <ztj1993@gmail.com>
+
+import crypto from "node:crypto";
+import type http from "node:http";
+import type { Duplex } from "node:stream";
+import { WebSocketServer, type WebSocket, type RawData } from "ws";
+
+import type { ConsoleHub } from "../console.js";
+import { logWarn } from "../logger.js";
+import {
+  ErrorCode,
+  makeRespErrEnvelope,
+  OpsletError,
+  ProtocolError,
+  serializeEnvelope,
+} from "../protocol.js";
+import {
+  buildHttpRespHeaders,
+  ctEqual,
+  EMPTY_SHA256_HEX,
+  HANDSHAKE_TIMEOUT_MS,
+  type HttpReqContext,
+  HttpVerifyStatus,
+  isValidNodeId,
+  peekRecord,
+  RecType,
+  SecSession,
+  sha256Hex,
+  verifyHttpReq,
+} from "../sec.js";
+
+export const DEFAULT_MAX_CTRL_BODY_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_FRAMES_BODY_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024;
+
+const WS_MSG_HIGH_WATER = 64;
+const WS_MSG_LOW_WATER = 16;
+const OPSLET_ATTACH_HANDLER = Symbol("opsletAttachHandler");
+const OPSLET_REQ_HANDLED = Symbol("opsletReqHandled");
+const OPSLET_HOST_CALLED = Symbol("opsletHostCalled");
+
+type RawListenerFn = ((...args: any[]) => void) & {
+  listener?: (...args: any[]) => void;
+  [OPSLET_ATTACH_HANDLER]?: boolean;
+};
+
+interface WrappedListener<T extends (...args: any[]) => void> {
+  fn: T;
+  once: boolean;
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("payload too large");
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+export interface AttachOptions {
+  prefix?: string;
+  maxCtrlBodyBytes?: number;
+  maxFramesBodyBytes?: number;
+  maxWsMessageBytes?: number;
+}
+
+export interface AttachedConsoleServer {
+  readonly prefix: string;
+  readonly wss: WebSocketServer;
+  detach(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+function getSingleHeader(req: http.IncomingMessage, name: string): string | undefined {
+  const v = req.headers[name.toLowerCase()];
+  if (Array.isArray(v)) return v[0];
+  return v;
+}
+
+function sigHeaders(
+  reqCtx: HttpReqContext | null,
+  status: number,
+  contentSha256Hex: string,
+  includeServerTs = false,
+): Record<string, string> {
+  if (!reqCtx) return {};
+  return buildHttpRespHeaders(reqCtx, status, contentSha256Hex, { includeServerTs });
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  payload: unknown,
+  reqCtx: HttpReqContext | null = null,
+  includeServerTs = false,
+): void {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": String(body.length),
+    ...sigHeaders(reqCtx, status, sha256Hex(body), includeServerTs),
+  });
+  res.end(body);
+}
+
+function sendErr(
+  res: http.ServerResponse,
+  status: number,
+  code: number,
+  msg: string,
+  op = "http.route",
+  closeConn = false,
+  reqCtx: HttpReqContext | null = null,
+  includeServerTs = false,
+): void {
+  const body = Buffer.from(serializeEnvelope(makeRespErrEnvelope("-", op, code, msg)), "utf8");
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "Content-Length": String(body.length),
+    ...sigHeaders(reqCtx, status, sha256Hex(body), includeServerTs),
+  };
+  if (closeConn) {
+    headers.Connection = "close";
+  }
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const clHdr = getSingleHeader(req, "content-length");
+  if (clHdr && /^\d+$/.test(clHdr.trim()) && Number(clHdr.trim()) > maxBytes) {
+    req.resume();
+    throw new PayloadTooLargeError();
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      req.resume();
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+function parseRangeHeader(
+  rangeHdr: string,
+  totalSize: number,
+): { start: number; end: number } | undefined {
+  const raw = rangeHdr.trim();
+  if (!raw.toLowerCase().startsWith("bytes=") || totalSize <= 0) {
+    return undefined;
+  }
+  const spec = raw.slice(6).trim();
+  if (spec.includes(",")) {
+    return undefined;
+  }
+  const parts = spec.split("-");
+  if (parts.length !== 2) {
+    return undefined;
+  }
+  const [leftRaw, rightRaw] = parts;
+  const left = leftRaw.trim();
+  const right = rightRaw.trim();
+
+  if (left === "") {
+    if (!/^\d+$/.test(right)) return undefined;
+    const suffix = Number(right);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return undefined;
+    return { start: Math.max(0, totalSize - suffix), end: totalSize - 1 };
+  }
+  if (!/^\d+$/.test(left)) return undefined;
+  const start = Number(left);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) return undefined;
+
+  let end = totalSize - 1;
+  if (right !== "") {
+    if (!/^\d+$/.test(right)) return undefined;
+    const parsedEnd = Number(right);
+    if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) return undefined;
+    end = Math.min(parsedEnd, totalSize - 1);
+  }
+  return { start, end };
+}
+
+function rawDataToBuffer(data: RawData): Buffer {
+  if (Buffer.isBuffer(data)) return data;
+  if (Array.isArray(data)) return Buffer.concat(data);
+  return Buffer.from(data);
+}
+
+export function attachToServer(
+  httpServer: http.Server,
+  hub: ConsoleHub,
+  options: AttachOptions = {},
+): AttachedConsoleServer {
+  const prefix = (options.prefix ?? "/v1/agent").replace(/\/+$/, "");
+  const maxCtrlBodyBytes = options.maxCtrlBodyBytes ?? DEFAULT_MAX_CTRL_BODY_BYTES;
+  const maxFramesBodyBytes = options.maxFramesBodyBytes ?? DEFAULT_MAX_FRAMES_BODY_BYTES;
+  const maxWsMessageBytes = options.maxWsMessageBytes ?? DEFAULT_MAX_WS_MESSAGE_BYTES;
+  const wss = new WebSocketServer({ noServer: true, maxPayload: maxWsMessageBytes });
+
+  const extractSubpath = (
+    rawUrl?: string,
+  ): { subpath?: string; fullPath: string; rawQuery: string } => {
+    const raw = rawUrl ?? "/";
+    let fullPath: string;
+    let rawQuery: string;
+    if (raw.startsWith("/")) {
+      const qIdx = raw.indexOf("?");
+      fullPath = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+      rawQuery = qIdx >= 0 ? raw.slice(qIdx + 1) : "";
+    } else {
+      const m = /^https?:\/\//i.exec(raw);
+      if (!m) {
+        return { subpath: undefined, fullPath: "/", rawQuery: "" };
+      }
+      const rest = raw.slice(m[0].length);
+      const slashIdx = rest.indexOf("/");
+      const qIdx = rest.indexOf("?");
+      const authEnd =
+        slashIdx >= 0 && qIdx >= 0
+          ? Math.min(slashIdx, qIdx)
+          : slashIdx >= 0
+            ? slashIdx
+            : qIdx >= 0
+              ? qIdx
+              : rest.length;
+      const authority = rest.slice(0, authEnd);
+      if (!authority || /[\s#\\]/.test(authority)) {
+        return { subpath: undefined, fullPath: "/", rawQuery: "" };
+      }
+      if (slashIdx >= 0 && (qIdx < 0 || slashIdx < qIdx)) {
+        fullPath = qIdx >= 0 ? rest.slice(slashIdx, qIdx) : rest.slice(slashIdx);
+        rawQuery = qIdx >= 0 ? rest.slice(qIdx + 1) : "";
+      } else {
+        fullPath = "/";
+        rawQuery = qIdx >= 0 ? rest.slice(qIdx + 1) : "";
+      }
+    }
+    if (!prefix) {
+      return { subpath: fullPath, fullPath, rawQuery };
+    }
+    if (fullPath === prefix || fullPath.startsWith(`${prefix}/`)) {
+      return { subpath: fullPath.slice(prefix.length) || "/", fullPath, rawQuery };
+    }
+    return { subpath: undefined, fullPath, rawQuery };
+  };
+
+  const handleHttpRequest = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    subpath: string,
+    fullPath: string,
+    rawQuery: string,
+  ): Promise<void> => {
+    const method = (req.method ?? "GET").toUpperCase();
+    const nodeId = (getSingleHeader(req, "x-node-id") ?? "").trim();
+
+    if (!nodeId || !isValidNodeId(nodeId)) {
+      sendErr(res, 401, ErrorCode.UNAUTHORIZED, "unauthorized", "sys.auth");
+      return;
+    }
+    let sk: string | null;
+    try {
+      sk = await hub.resolveSecret(nodeId);
+    } catch {
+      sendErr(res, 500, ErrorCode.INTERNAL_ERROR, "internal error", "sys.auth");
+      return;
+    }
+    if (!sk) {
+      sendErr(res, 401, ErrorCode.UNAUTHORIZED, "unauthorized", "sys.auth");
+      return;
+    }
+
+    // Strict spec order: verify format, HMAC, window, and nonce BEFORE buffering POST body
+    const vr = verifyHttpReq(
+      sk,
+      method,
+      fullPath,
+      rawQuery,
+      nodeId,
+      getSingleHeader(req, "authorization"),
+      getSingleHeader(req, "x-opslet-ts"),
+      getSingleHeader(req, "x-opslet-nonce"),
+      getSingleHeader(req, "x-opslet-content-sha256"),
+      {
+        actualBodySha256Hex: method === "POST" ? undefined : EMPTY_SHA256_HEX,
+        nonceCache: hub.httpNonceCache,
+        scopeKey: nodeId,
+      },
+    );
+    if (vr.status !== HttpVerifyStatus.OK) {
+      if (vr.status === HttpVerifyStatus.ERR_SKEW) {
+        sendErr(res, 401, ErrorCode.UNAUTHORIZED, "clock skew", "sys.auth", false, vr.ctx, true);
+      } else if (vr.status === HttpVerifyStatus.ERR_REPLAY) {
+        sendErr(res, 401, ErrorCode.UNAUTHORIZED, "replayed nonce", "sys.auth", false, vr.ctx);
+      } else if (vr.status === HttpVerifyStatus.ERR_BODY_HASH) {
+        sendErr(
+          res,
+          401,
+          ErrorCode.UNAUTHORIZED,
+          "content sha256 mismatch",
+          "sys.auth",
+          false,
+          vr.ctx,
+        );
+      } else {
+        sendErr(res, 401, ErrorCode.UNAUTHORIZED, "unauthorized", "sys.auth");
+      }
+      return;
+    }
+    const reqCtx: HttpReqContext = vr.ctx!;
+    let preReadBody: Buffer | undefined;
+
+    if (method === "POST") {
+      const maxSz = subpath === "/frames" ? maxFramesBodyBytes : maxCtrlBodyBytes;
+      try {
+        preReadBody = await readBody(req, maxSz);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendErr(
+            res,
+            413,
+            ErrorCode.BAD_REQUEST,
+            "payload too large",
+            "http.route",
+            true,
+            reqCtx,
+          );
+          return;
+        }
+        throw err;
+      }
+      if (!ctEqual(sha256Hex(preReadBody), reqCtx.reqContentSha256)) {
+        sendErr(
+          res,
+          401,
+          ErrorCode.UNAUTHORIZED,
+          "content sha256 mismatch",
+          "sys.auth",
+          false,
+          reqCtx,
+        );
+        return;
+      }
+    }
+
+    if (method === "POST" && subpath === "/poll") {
+      const pollAbort = new AbortController();
+      const onConnClose = () => {
+        if (!res.writableFinished) {
+          pollAbort.abort();
+        }
+      };
+      if (res.destroyed || res.closed || res.writableEnded || req.socket?.destroyed) {
+        pollAbort.abort();
+      } else {
+        res.once("close", onConnClose);
+      }
+      try {
+        const raw = preReadBody!;
+        if (pollAbort.signal.aborted) {
+          return;
+        }
+        const parsed = raw.length > 0 ? JSON.parse(raw.toString("utf8")) : {};
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new ProtocolError("poll body must be a JSON object");
+        }
+        const obj = parsed as Record<string, unknown>;
+        if (pollAbort.signal.aborted) {
+          return;
+        }
+        const out = await hub.handleHttpPoll(nodeId, obj, pollAbort.signal);
+        if (!pollAbort.signal.aborted && !res.writableEnded && !res.destroyed) {
+          sendJson(res, 200, out, reqCtx);
+        }
+      } catch (err) {
+        if (pollAbort.signal.aborted || res.writableEnded || res.destroyed) {
+          return;
+        }
+        if (err instanceof OpsletError) {
+          const st = err.code === ErrorCode.FORBIDDEN ? 403 : 400;
+          sendErr(res, st, err.code, err.msg, "agent.poll", false, reqCtx);
+        } else {
+          sendErr(res, 400, ErrorCode.BAD_REQUEST, (err as Error).message, "agent.poll", false, reqCtx);
+        }
+      } finally {
+        res.off("close", onConnClose);
+      }
+      return;
+    }
+
+    if (method === "POST" && subpath === "/reply") {
+      try {
+        const raw = preReadBody!;
+        const parsed = raw.length > 0 ? JSON.parse(raw.toString("utf8")) : {};
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new ProtocolError("reply body must be a JSON object");
+        }
+        const obj = parsed as Record<string, unknown>;
+        const out = await hub.handleHttpReply(nodeId, obj);
+        sendJson(res, 200, out, reqCtx);
+      } catch (err) {
+        if (err instanceof OpsletError) {
+          const st = err.code === ErrorCode.FORBIDDEN ? 403 : 400;
+          sendErr(res, st, err.code, err.msg, "agent.reply", false, reqCtx);
+        } else {
+          sendErr(res, 400, ErrorCode.BAD_REQUEST, (err as Error).message, "agent.reply", false, reqCtx);
+        }
+      }
+      return;
+    }
+
+    if (method === "POST" && subpath === "/frames") {
+      try {
+        await hub.handleHttpFrames(nodeId, preReadBody!);
+        sendJson(res, 200, { ok: true }, reqCtx);
+      } catch (err) {
+        if (err instanceof OpsletError) {
+          const st = err.code === ErrorCode.FORBIDDEN ? 403 : 400;
+          sendErr(res, st, err.code, err.msg, "agent.frames", false, reqCtx);
+        } else {
+          sendErr(res, 400, ErrorCode.BAD_REQUEST, (err as Error).message, "agent.frames", false, reqCtx);
+        }
+      }
+      return;
+    }
+
+    if (method === "GET" && subpath.startsWith("/file/")) {
+      const xferId = subpath.slice("/file/".length);
+      if (!xferId || xferId.includes("/")) {
+        sendErr(res, 404, ErrorCode.NOT_FOUND, "invalid xfer_id", "file.put", false, reqCtx);
+        return;
+      }
+      let staged;
+      try {
+        staged = hub.getStagedFile(nodeId, xferId);
+      } catch (err) {
+        if (err instanceof OpsletError) {
+          const st = err.code === ErrorCode.FORBIDDEN ? 403 : 404;
+          sendErr(res, st, err.code, err.msg, "file.put", false, reqCtx);
+          return;
+        }
+        throw err;
+      }
+      if (!staged || !staged.acquireDownload()) {
+        sendErr(res, 404, ErrorCode.NOT_FOUND, "transfer not found", "file.put", false, reqCtx);
+        return;
+      }
+
+      try {
+        staged.onActivity?.();
+        const freshPre = await staged.checkSourceFresh();
+        if (!freshPre.ok) {
+          sendErr(res, 409, ErrorCode.CONFLICT, "source file modified during transfer", "file.put", false, reqCtx);
+          return;
+        }
+        const liveMtimeMs = freshPre.mtimeMs > 0 ? freshPre.mtimeMs : staged.mtimeMs;
+        const total = staged.totalSize;
+        const rangeHdr = getSingleHeader(req, "range");
+        if (total === 0) {
+          if (rangeHdr) {
+            res.writeHead(416, {
+              "Content-Range": "bytes */0",
+              "Content-Length": "0",
+              ...sigHeaders(reqCtx, 416, EMPTY_SHA256_HEX),
+            });
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Accept-Ranges": "bytes",
+            "Content-Length": "0",
+            ...(liveMtimeMs > 0 ? { "X-File-Mtime": String(liveMtimeMs) } : {}),
+            ...sigHeaders(reqCtx, 200, EMPTY_SHA256_HEX),
+          });
+          res.end();
+          await hub.notifyStagedProgress(staged, 0);
+          return;
+        }
+
+        let start = 0;
+        let end = total - 1;
+        let respStatus = 200;
+        const baseHeaders: Record<string, string> = {
+          "Content-Type": "application/octet-stream",
+          "Accept-Ranges": "bytes",
+        };
+        if (liveMtimeMs > 0) {
+          baseHeaders["X-File-Mtime"] = String(liveMtimeMs);
+        }
+        if (rangeHdr) {
+          const parsed = parseRangeHeader(rangeHdr, total);
+          if (!parsed) {
+            res.writeHead(416, {
+              "Content-Range": `bytes */${total}`,
+              "Content-Length": "0",
+              ...sigHeaders(reqCtx, 416, EMPTY_SHA256_HEX),
+            });
+            res.end();
+            return;
+          }
+          start = parsed.start;
+          end = parsed.end;
+          respStatus = 206;
+          baseHeaders["Content-Range"] = `bytes ${start}-${end}/${total}`;
+        }
+        const length = end - start + 1;
+        baseHeaders["Content-Length"] = String(length);
+
+        let bufferedChunk: Buffer | undefined;
+        let chunkSha: string;
+        if (length <= 1024 * 1024) {
+          const parts: Buffer[] = [];
+          const readBytes = await staged.streamRange(start, end, async (c) => {
+            parts.push(c);
+            return true;
+          });
+          if (readBytes < length) {
+            sendErr(res, 409, ErrorCode.CONFLICT, "staged file truncated", "file.put", false, reqCtx);
+            return;
+          }
+          bufferedChunk = Buffer.concat(parts);
+          chunkSha = sha256Hex(bufferedChunk);
+        } else {
+          const h = crypto.createHash("sha256");
+          const hashedBytes = await staged.streamRange(start, end, async (c) => {
+            h.update(c);
+            return true;
+          });
+          if (hashedBytes < length) {
+            sendErr(res, 409, ErrorCode.CONFLICT, "staged file truncated", "file.put", false, reqCtx);
+            return;
+          }
+          chunkSha = h.digest("hex");
+        }
+        const freshPost = await staged.checkSourceFresh();
+        if (!freshPost.ok) {
+          sendErr(res, 409, ErrorCode.CONFLICT, "source file modified during transfer", "file.put", false, reqCtx);
+          return;
+        }
+        if (freshPost.mtimeMs > 0) {
+          baseHeaders["X-File-Mtime"] = String(freshPost.mtimeMs);
+        }
+        Object.assign(baseHeaders, sigHeaders(reqCtx, respStatus, chunkSha));
+
+        res.writeHead(respStatus, baseHeaders);
+
+        let sentBytes = 0;
+        if (bufferedChunk !== undefined) {
+          sentBytes = bufferedChunk.length;
+          if (sentBytes < length) {
+            res.destroy();
+            return;
+          }
+          if (!res.destroyed && !res.writableEnded) {
+            res.end(bufferedChunk);
+            await hub.notifyStagedProgress(staged, start + sentBytes);
+          }
+        } else {
+          sentBytes = await staged.streamRange(start, end, async (chunk) => {
+            if (res.destroyed || res.writableEnded) {
+              return false;
+            }
+            if (chunk.length === 0) {
+              return true;
+            }
+            const ok = res.write(chunk);
+            if (!ok) {
+              const canContinue = await new Promise<boolean>((resolve) => {
+                const onDrain = () => {
+                  cleanup();
+                  resolve(true);
+                };
+                const onAbort = () => {
+                  cleanup();
+                  resolve(false);
+                };
+                const cleanup = () => {
+                  res.off("drain", onDrain);
+                  res.off("close", onAbort);
+                  res.off("error", onAbort);
+                };
+                res.once("drain", onDrain);
+                res.once("close", onAbort);
+                res.once("error", onAbort);
+              });
+              return canContinue;
+            }
+            return true;
+          });
+          if (sentBytes < length) {
+            if (!res.destroyed) {
+              res.destroy();
+            }
+            return;
+          }
+          if (!res.destroyed && !res.writableEnded) {
+            res.end();
+            await hub.notifyStagedProgress(staged, start + sentBytes);
+          }
+        }
+      } finally {
+        await staged.releaseDownload();
+      }
+      return;
+    }
+
+    sendErr(res, 404, ErrorCode.NOT_FOUND, "not found", "http.route", false, reqCtx);
+  };
+
+  // Wrap existing (and subsequently added) 'request'/'upgrade' listeners so
+  // Express / Fastify / Koa / native servers coexist regardless of attach order.
+  const captureRawListeners = <T extends (...args: any[]) => void>(
+    event: "request" | "upgrade",
+  ): Array<WrappedListener<T>> => {
+    const raw = httpServer.rawListeners(event) as RawListenerFn[];
+    return raw.map((entry) => {
+      if (typeof entry.listener === "function") {
+        return { fn: entry.listener as T, once: true };
+      }
+      return { fn: entry as T, once: false };
+    });
+  };
+
+  const existingListeners = captureRawListeners<
+    (req: http.IncomingMessage, res: http.ServerResponse) => void
+  >("request");
+  httpServer.removeAllListeners("request");
+
+  const requestHandler = ((req: http.IncomingMessage, res: http.ServerResponse): void => {
+    const reqBag = req as unknown as Record<symbol, boolean>;
+    const { subpath, fullPath, rawQuery } = extractSubpath(req.url);
+    if (
+      subpath !== undefined &&
+      (subpath === "/poll" ||
+        subpath === "/reply" ||
+        subpath === "/frames" ||
+        subpath.startsWith("/file/"))
+    ) {
+      reqBag[OPSLET_REQ_HANDLED] = true;
+      handleHttpRequest(req, res, subpath, fullPath, rawQuery).catch((err) => {
+        logWarn(hub.logger, "reverse HTTP request handler failed", {
+          subpath,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        if (res.destroyed || res.writableEnded) {
+          return;
+        }
+        if (!res.headersSent) {
+          try {
+            sendErr(res, 500, ErrorCode.INTERNAL_ERROR, "internal error");
+          } catch {
+            res.destroy();
+          }
+        } else {
+          res.destroy();
+        }
+      });
+      return;
+    }
+
+    if (existingListeners.length > 0) {
+      const snapshot = existingListeners.slice();
+      for (const item of snapshot) {
+        if (reqBag[OPSLET_REQ_HANDLED]) {
+          break;
+        }
+        const isAttach = Boolean((item.fn as RawListenerFn)[OPSLET_ATTACH_HANDLER]);
+        if (item.once) {
+          const idx = existingListeners.indexOf(item);
+          if (idx >= 0) existingListeners.splice(idx, 1);
+        }
+        if (!isAttach) {
+          reqBag[OPSLET_HOST_CALLED] = true;
+        }
+        item.fn.call(httpServer, req, res);
+      }
+    }
+
+    if (
+      !reqBag[OPSLET_REQ_HANDLED] &&
+      !reqBag[OPSLET_HOST_CALLED] &&
+      httpServer.rawListeners("request").includes(requestHandler) &&
+      !res.headersSent &&
+      !res.writableEnded &&
+      !res.destroyed
+    ) {
+      sendErr(res, 404, ErrorCode.NOT_FOUND, "not found");
+    }
+  }) as RawListenerFn;
+  requestHandler[OPSLET_ATTACH_HANDLER] = true;
+  httpServer.on("request", requestHandler);
+
+  const existingUpgradeListeners = captureRawListeners<
+    (req: http.IncomingMessage, socket: Duplex, head: Buffer) => void
+  >("upgrade");
+  httpServer.removeAllListeners("upgrade");
+
+  const upgradeHandler = ((req: http.IncomingMessage, socket: Duplex, head: Buffer): void => {
+    const reqBag = req as unknown as Record<symbol, boolean>;
+    const { subpath } = extractSubpath(req.url);
+    if (subpath !== "/ws") {
+      if (existingUpgradeListeners.length > 0) {
+        const snapshot = existingUpgradeListeners.slice();
+        for (const item of snapshot) {
+          if (reqBag[OPSLET_REQ_HANDLED]) {
+            break;
+          }
+          const isAttach = Boolean((item.fn as RawListenerFn)[OPSLET_ATTACH_HANDLER]);
+          if (item.once) {
+            const idx = existingUpgradeListeners.indexOf(item);
+            if (idx >= 0) existingUpgradeListeners.splice(idx, 1);
+          }
+          if (!isAttach) {
+            reqBag[OPSLET_HOST_CALLED] = true;
+          }
+          item.fn.call(httpServer, req, socket, head);
+        }
+      }
+      if (
+        !reqBag[OPSLET_REQ_HANDLED] &&
+        !reqBag[OPSLET_HOST_CALLED] &&
+        httpServer.rawListeners("upgrade").includes(upgradeHandler)
+      ) {
+        try {
+          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        } catch {
+          // ignore write error on closing socket
+        }
+        socket.destroy();
+      }
+      return;
+    }
+
+    reqBag[OPSLET_REQ_HANDLED] = true;
+    const headerNodeId = (getSingleHeader(req, "x-node-id") ?? "").trim();
+    wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+      handleWsClient(ws, headerNodeId).catch((err) => {
+        logWarn(hub.logger, "reverse WS handler failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        ws.terminate();
+      });
+    });
+  }) as RawListenerFn;
+  upgradeHandler[OPSLET_ATTACH_HANDLER] = true;
+  httpServer.on("upgrade", upgradeHandler);
+
+  let detaching = false;
+  const onNewListener = (event: string | symbol, listener: RawListenerFn): void => {
+    if (detaching || listener[OPSLET_ATTACH_HANDLER]) return;
+    if (event === "request" && listener !== requestHandler) {
+      queueMicrotask(() => {
+        if (detaching || !httpServer.rawListeners("request").includes(requestHandler)) return;
+        const raw = httpServer.rawListeners("request") as RawListenerFn[];
+        const match = raw.find((r) => r === listener || r.listener === listener);
+        if (!match) return;
+        const isOnce = match !== listener && match.listener === listener;
+        httpServer.off("request", listener);
+        existingListeners.push({
+          fn: listener as (req: http.IncomingMessage, res: http.ServerResponse) => void,
+          once: isOnce,
+        });
+      });
+    } else if (event === "upgrade" && listener !== upgradeHandler) {
+      queueMicrotask(() => {
+        if (detaching || !httpServer.rawListeners("upgrade").includes(upgradeHandler)) return;
+        const raw = httpServer.rawListeners("upgrade") as RawListenerFn[];
+        const match = raw.find((r) => r === listener || r.listener === listener);
+        if (!match) return;
+        const isOnce = match !== listener && match.listener === listener;
+        httpServer.off("upgrade", listener);
+        existingUpgradeListeners.push({
+          fn: listener as (req: http.IncomingMessage, socket: Duplex, head: Buffer) => void,
+          once: isOnce,
+        });
+      });
+    }
+  };
+  httpServer.on("newListener", onNewListener);
+
+  const handleWsClient = async (ws: WebSocket, headerNodeId: string): Promise<void> => {
+    const sendBinary = (buf: Buffer): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        if (ws.readyState !== ws.OPEN) {
+          reject(new Error("websocket not open"));
+          return;
+        }
+        ws.send(buf, { binary: true }, (err) => (err ? reject(err) : resolve()));
+      });
+
+    // Authenticated reverse WS: Binary-only 2-step handshake + outer security record layer
+    const sec = new SecSession({ isAgent: false });
+    let authedNodeId = "";
+    let rxAad = "";
+    let txAad = "";
+    let session: Awaited<ReturnType<ConsoleHub["registerWsConnection"]>>["session"] | undefined;
+    let token: symbol | undefined;
+    let closed = false;
+
+    const hsTimer = setTimeout(() => {
+      if (!session && !closed) {
+        closed = true;
+        ws.close(4401, "handshake timeout");
+      }
+    }, HANDSHAKE_TIMEOUT_MS);
+
+    let sendChain: Promise<void> = Promise.resolve();
+    const enqueueSendBinary = (buf: Buffer): Promise<void> => {
+      const next = sendChain.then(() => sendBinary(buf));
+      sendChain = next.catch(() => {});
+      return next;
+    };
+
+    const sendSecText = (text: string): Promise<void> => {
+      const next = sendChain.then(() => {
+        const { pkt } = sec.wrapData(RecType.DATA_CTRL, txAad, Buffer.from(text, "utf8"));
+        return sendBinary(pkt);
+      });
+      sendChain = next.catch(() => {});
+      return next;
+    };
+
+    const sendSecBinary = (buf: Buffer): Promise<void> => {
+      const next = sendChain.then(() => {
+        const { pkt } = sec.wrapData(RecType.DATA_FRAME, txAad, buf);
+        return sendBinary(pkt);
+      });
+      sendChain = next.catch(() => {});
+      return next;
+    };
+
+    let chain: Promise<void> = Promise.resolve();
+    let pendingMsgs = 0;
+    let wsPaused = false;
+    const maybeResumeWs = () => {
+      if (wsPaused && pendingMsgs <= WS_MSG_LOW_WATER && !closed && ws.readyState === ws.OPEN) {
+        wsPaused = false;
+        ws.resume();
+      }
+    };
+    ws.on("message", (data: RawData, isBinary: boolean) => {
+      const buf = rawDataToBuffer(data);
+      pendingMsgs += 1;
+      if (!wsPaused && pendingMsgs >= WS_MSG_HIGH_WATER) {
+        wsPaused = true;
+        ws.pause();
+      }
+      chain = chain
+        .then(async () => {
+          if (closed) return;
+          try {
+            if (!isBinary) {
+              closed = true;
+              clearTimeout(hsTimer);
+              ws.close(4401, "binary required");
+              return;
+            }
+            const rec = peekRecord(buf);
+            if (!rec) {
+              if (!session) {
+                closed = true;
+                clearTimeout(hsTimer);
+                ws.close(4401, "invalid security record");
+              }
+              return;
+            }
+
+            if (rec.flags === RecType.AUTH_INIT) {
+              const nid = SecSession.parseInitNodeId(buf);
+              if (!nid || (headerNodeId && nid !== headerNodeId)) {
+                if (!session) {
+                  closed = true;
+                  clearTimeout(hsTimer);
+                  ws.close(4401, "invalid node_id");
+                }
+                return;
+              }
+              if (authedNodeId && nid !== authedNodeId) {
+                if (!session) {
+                  closed = true;
+                  clearTimeout(hsTimer);
+                  ws.close(4401, "node_id mismatch");
+                }
+                return;
+              }
+              const sk = await hub.resolveSecret(nid);
+              if (closed) return;
+              if (!sk) {
+                if (!session) {
+                  closed = true;
+                  clearTimeout(hsTimer);
+                  ws.close(4401, "unauthorized");
+                }
+                return;
+              }
+              const candidateRx = `ws-rev:a2c:${nid}`;
+              const candidateTx = `ws-rev:c2a:${nid}`;
+              const candidateCh = `ws-rev:${nid}`;
+              const hsRes = sec.handleInit(sk, candidateRx, candidateTx, candidateCh, buf, {
+                expectedNodeId: nid,
+                activateIfIdle: false,
+              });
+              if (!hsRes) {
+                if (!session) {
+                  closed = true;
+                  clearTimeout(hsTimer);
+                  ws.close(4401, "unauthorized");
+                }
+                return;
+              }
+              authedNodeId = nid;
+              rxAad = candidateRx;
+              txAad = candidateTx;
+              try {
+                await enqueueSendBinary(hsRes.respPkt);
+              } catch {
+                // ignore send failure on closing socket
+              }
+              return;
+            }
+
+            if (!authedNodeId) {
+              closed = true;
+              clearTimeout(hsTimer);
+              ws.close(4401, "handshake required");
+              return;
+            }
+
+            const unwrapped = sec.unwrapData(rxAad, buf);
+            if (unwrapped.status !== "ok") {
+              if (!session) {
+                closed = true;
+                clearTimeout(hsTimer);
+                ws.close(4401, "unauthorized");
+              }
+              return;
+            }
+
+            let newlyRegistered = false;
+            if (!session) {
+              clearTimeout(hsTimer);
+              const reg = await hub.registerWsConnection(authedNodeId, sendSecText, sendSecBinary, {
+                authNodeId: authedNodeId,
+                deferOnlineNotify: true,
+              });
+              session = reg.session;
+              token = reg.token;
+              newlyRegistered = true;
+              if (closed) return;
+            }
+
+            if (unwrapped.flags === RecType.DATA_CTRL) {
+              await hub.handleWsText(session, unwrapped.payload.toString("utf8"));
+            } else if (unwrapped.flags === RecType.DATA_FRAME) {
+              await hub.handleWsBinary(session, unwrapped.payload);
+            }
+            if (newlyRegistered && !closed) {
+              await hub.ensureWsOnlineNotified(session);
+            }
+          } catch (err) {
+            closed = true;
+            clearTimeout(hsTimer);
+            if (err instanceof OpsletError && err.code === ErrorCode.FORBIDDEN) {
+              ws.close(4403, "forbidden");
+            } else if (err instanceof OpsletError && err.code === ErrorCode.UNAUTHORIZED) {
+              ws.close(4401, "unauthorized");
+            } else if (err instanceof OpsletError && err.code === ErrorCode.BUSY) {
+              ws.close(1013, "try again later");
+            } else if (!session) {
+              ws.close(4401, "unauthorized");
+            } else {
+              ws.close(1002, "protocol error");
+            }
+          }
+        })
+        .finally(() => {
+          pendingMsgs -= 1;
+          maybeResumeWs();
+        });
+    });
+
+    const onEnd = () => {
+      closed = true;
+      clearTimeout(hsTimer);
+      void chain.catch(() => {}).finally(() => {
+        if (session && token) {
+          void hub.unregisterWsConnection(session, token);
+        }
+      });
+    };
+    ws.on("close", onEnd);
+    ws.on("error", onEnd);
+  };
+
+  let detached = false;
+  const detach = async (): Promise<void> => {
+    if (detached) return;
+    detached = true;
+    detaching = true;
+    httpServer.off("newListener", onNewListener);
+    httpServer.off("request", requestHandler);
+    httpServer.off("upgrade", upgradeHandler);
+    for (const item of existingListeners) {
+      if (item.once) httpServer.once("request", item.fn);
+      else httpServer.on("request", item.fn);
+    }
+    for (const item of existingUpgradeListeners) {
+      if (item.once) httpServer.once("upgrade", item.fn);
+      else httpServer.on("upgrade", item.fn);
+    }
+    for (const client of wss.clients) {
+      client.terminate();
+    }
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  };
+
+  return {
+    prefix,
+    wss,
+    detach,
+    async [Symbol.asyncDispose](): Promise<void> {
+      await detach();
+    },
+  };
+}

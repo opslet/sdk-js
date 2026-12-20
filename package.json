@@ -1,0 +1,69 @@
+{
+  "name": "@opslet/sdk",
+  "version": "0.1.0",
+  "description": "Official Node.js TypeScript client and reverse console hub SDK for opslet",
+  "license": "Apache-2.0",
+  "author": "ZhangTianJie <ztj1993@gmail.com>",
+  "keywords": [
+    "opslet",
+    "remote-exec",
+    "file-transfer",
+    "websocket",
+    "mqtt",
+    "devops",
+    "edge",
+    "iot",
+    "sdk"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/opslet/sdk-js.git"
+  },
+  "homepage": "https://github.com/opslet/sdk-js#readme",
+  "bugs": {
+    "url": "https://github.com/opslet/sdk-js/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./adapters/nodeHttp": {
+      "types": "./dist/adapters/nodeHttp.d.ts",
+      "import": "./dist/adapters/nodeHttp.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "peerDependencies": {
+    "mqtt": ">=5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "mqtt": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "mqtt": "^5.10.0",
+    "typescript": "^5.7.0"
+  }
+}

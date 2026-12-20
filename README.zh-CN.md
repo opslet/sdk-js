@@ -24,17 +24,23 @@
 - **必选依赖**：`ws`（`^8.18.0`）
 - **可选依赖**：`mqtt`（`>= 5.0.0`，可选 `peerDependencies`，仅使用 `MqttBridge` 时需要）
 
-## 安装与构建
+## 安装
 
 ```bash
-npm install
-npm run build   # 编译 TypeScript 至 dist/
+npm install @opslet/sdk
 ```
 
 如需启用 MQTT 桥接能力，同时安装 `mqtt`：
 
 ```bash
 npm install mqtt
+```
+
+从本地仓库源码开发与构建：
+
+```bash
+npm install
+npm run build   # 编译 TypeScript 至 dist/
 ```
 
 ## 快速上手

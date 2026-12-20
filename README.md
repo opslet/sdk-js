@@ -4,7 +4,7 @@
 
 <h1 align="center">@opslet/sdk</h1>
 
-<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">English | <a href="https://github.com/opslet/sdk-js/blob/HEAD/README.zh-CN.md">简体中文</a></p>
 
 Official Node.js TypeScript client and Control Hub SDK (ESM-only) for `opslet`, encapsulating wire-protocol codecs, direct connection client (`DirectClient`), reverse console (`ConsoleHub`), `node:http` server adapter, and MQTT bridge.
 
@@ -24,17 +24,23 @@ Official Node.js TypeScript client and Control Hub SDK (ESM-only) for `opslet`, 
 - **Required dependency**: `ws` (`^8.18.0`)
 - **Optional dependency**: `mqtt` (`>= 5.0.0`, optional `peerDependencies`, required only when using `MqttBridge`)
 
-## Installation & Build
+## Installation
 
 ```bash
-npm install
-npm run build   # Compile TypeScript to dist/
+npm install @opslet/sdk
 ```
 
 To enable MQTT bridging, also install `mqtt`:
 
 ```bash
 npm install mqtt
+```
+
+For local development from a repository checkout:
+
+```bash
+npm install
+npm run build   # Compile TypeScript to dist/
 ```
 
 ## Quick Start
@@ -149,10 +155,10 @@ OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 npm test
 
 ## Detailed Documentation
 
-For full API signatures, streaming task interaction, MQTT bridging, TLS / mTLS, and error handling, see [docs/nodejs.md](docs/nodejs.md).
+For full API signatures, streaming task interaction, MQTT bridging, TLS / mTLS, and error handling, see [docs/nodejs.md](https://github.com/opslet/sdk-js/blob/HEAD/docs/nodejs.md).
 
 ## License & Security
 
-- Copyright (C) 2026 ZhangTianJie `<ztj1993@gmail.com>`; see [NOTICE](NOTICE).
-- This project is licensed under `Apache-2.0`; see [LICENSE](LICENSE).
-- Do not disclose security vulnerabilities via public issues; follow [SECURITY.md](SECURITY.md) for private reporting.
+- Copyright (C) 2026 ZhangTianJie `<ztj1993@gmail.com>`; see [NOTICE](https://github.com/opslet/sdk-js/blob/HEAD/NOTICE).
+- This project is licensed under `Apache-2.0`; see [LICENSE](https://github.com/opslet/sdk-js/blob/HEAD/LICENSE).
+- Do not disclose security vulnerabilities via public issues; follow [SECURITY.md](https://github.com/opslet/sdk-js/blob/HEAD/SECURITY.md) for private reporting.

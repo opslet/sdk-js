@@ -13,6 +13,14 @@
 - **必选依赖**：`ws`（`^8.18.0`）；HTTP 客户端统一使用 Node.js 内置 `node:http` / `node:https`（零额外 HTTP 依赖，原生支持自定义 TLS/mTLS）
 - **可选依赖**：`mqtt`（`>= 5.0.0`，`peerDependencies` 标记为可选，仅使用 `MqttBridge` 时需要）
 
+从 npm 安装：
+
+```bash
+npm install @opslet/sdk
+# 可选：仅使用 MqttBridge 时需要
+npm install mqtt
+```
+
 本地构建与测试：
 
 ```bash

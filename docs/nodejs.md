@@ -13,6 +13,14 @@ English | [简体中文](nodejs.zh-CN.md)
 - **Required dependency**: `ws` (`^8.18.0`); HTTP transport uses Node.js built-in `node:http` / `node:https` (zero extra HTTP dependencies, native custom TLS/mTLS support)
 - **Optional dependency**: `mqtt` (`>= 5.0.0`, listed as optional in `peerDependencies`, required only when using `MqttBridge`)
 
+Install from npm:
+
+```bash
+npm install @opslet/sdk
+# Optional: required only when using MqttBridge
+npm install mqtt
+```
+
 Local build and tests:
 
 ```bash

@@ -52,6 +52,39 @@ jobs:
           ls -lh release-assets
           cat release-assets/SHA256SUMS.txt
 
+      - name: Smoke test tarball in Docker
+        run: |
+          docker run --rm -v "${{ github.workspace }}/release-assets:/dist:ro" node:22-slim sh -ec '
+            mkdir -p /tmp/smoke
+            cd /tmp/smoke
+            npm init -y >/dev/null
+            npm pkg set type=module
+            npm install --no-audit --no-fund /dist/*.tgz
+            node --input-type=module <<EOF
+          import * as sdk from "@opslet/sdk";
+          import { attachToServer } from "@opslet/sdk/adapters/nodeHttp";
+
+          const hub = new sdk.ConsoleHub({ token: "secret" });
+          const client = new sdk.DirectClient("http://127.0.0.1:8380", "secret");
+          if (typeof attachToServer !== "function") throw new Error("attachToServer missing");
+          if (typeof sdk.MqttBridge !== "function") throw new Error("MqttBridge missing");
+          const encoded = sdk.encodeFrame({
+            kind: sdk.StreamKind.STDOUT,
+            streamId: 1,
+            seq: 1,
+            flags: 0,
+            payload: Buffer.from("smoke"),
+          });
+          const frames = new sdk.FrameDecoder().feed(encoded);
+          if (frames.length !== 1 || Buffer.from(frames[0].payload).toString() !== "smoke") {
+            throw new Error("frame decode mismatch");
+          }
+          await hub.close();
+          if (!client) throw new Error("client missing");
+          console.log("Docker tarball smoke test OK");
+          EOF
+          '
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

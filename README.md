@@ -1,6 +1,10 @@
-# @opslet/sdk
+<p align="center">
+  <img src="https://raw.githubusercontent.com/opslet/.github/main/assets/opslet-icon.svg" alt="opslet" width="72" height="72" />
+</p>
 
-English | [简体中文](README.zh-CN.md)
+<h1 align="center">@opslet/sdk</h1>
+
+<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 Official Node.js TypeScript client and Control Hub SDK (ESM-only) for `opslet`, encapsulating wire-protocol codecs, direct connection client (`DirectClient`), reverse console (`ConsoleHub`), `node:http` server adapter, and MQTT bridge.
 

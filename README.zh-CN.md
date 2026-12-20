@@ -1,6 +1,10 @@
-# @opslet/sdk
+<p align="center">
+  <img src="https://raw.githubusercontent.com/opslet/.github/main/assets/opslet-icon.svg" alt="opslet" width="72" height="72" />
+</p>
 
-[English](README.md) | 简体中文
+<h1 align="center">@opslet/sdk</h1>
+
+<p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 `opslet` 官方 Node.js TypeScript 客户端与中央控制台 SDK（纯 ESM），统一封装线协议编解码、正向直连客户端（`DirectClient`）、反向控制台（`ConsoleHub`）、`node:http` 服务端适配器与 MQTT 桥接器。
 

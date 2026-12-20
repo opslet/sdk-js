@@ -1,6 +1,6 @@
 {
   "name": "@opslet/sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Official Node.js TypeScript client and reverse console hub SDK for opslet",
   "license": "Apache-2.0",
   "author": "ZhangTianJie <ztj1993@gmail.com>",
@@ -45,6 +45,9 @@
     "NOTICE",
     "README.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs"

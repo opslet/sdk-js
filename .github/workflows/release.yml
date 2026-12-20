@@ -23,6 +23,21 @@ jobs:
           node-version: "22"
           cache: npm
 
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const expected = `v${pkg.version}`;
+            const actual = process.env.GITHUB_REF_NAME;
+            if (actual !== expected) {
+              console.error(`Tag ${actual} does not match package.json version ${pkg.version} (expected ${expected})`);
+              process.exit(1);
+            }
+            console.log(`Verified tag ${actual} matches package version ${pkg.version}`);
+          '
+
       - name: Install dependencies
         run: npm ci
 
@@ -44,10 +59,50 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
+  publish-npm:
+    name: Publish to npm
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@opslet/sdk
+    permissions:
+      id-token: write
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-js-release-assets
+          path: release-assets
+
+      - name: Publish package to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm --version
+          TGZ=$(ls release-assets/*.tgz | head -n 1)
+          EXTRA_ARGS="--provenance --access public"
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            EXTRA_ARGS="${EXTRA_ARGS} --tag next"
+          fi
+          if [[ -n "${NPM_TOKEN}" ]]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > "${RUNNER_TEMP}/.npmrc"
+            NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc" npm publish "${TGZ}" ${EXTRA_ARGS}
+            rm -f "${RUNNER_TEMP}/.npmrc"
+          else
+            npm publish "${TGZ}" ${EXTRA_ARGS}
+          fi
+
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build]
+    needs: [build, publish-npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write

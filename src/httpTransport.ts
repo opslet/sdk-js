@@ -10,8 +10,13 @@ import { ErrorCode, OpsletError, parseEnvelope, type Envelope } from "./protocol
 import {
   adjustedWallMs,
   buildHttpReqHeaders,
+  ChaCha20Stream,
+  chacha20Xor,
   ctEqual,
+  deriveHttpReqKey,
+  deriveHttpRespKey,
   EMPTY_SHA256_HEX,
+  genNonceHex,
   parseU64Strict,
   sha256Hex,
   verifyHttpResp,
@@ -63,6 +68,7 @@ export class DirectHttpTransport {
   private readonly getToken: () => string;
   private readonly defaultTimeoutMs: number;
   private readonly tlsOpts: Record<string, unknown>;
+  private readonly encrypt: boolean;
   private httpBase = "";
   private httpAgent?: http.Agent;
   private httpsAgent?: https.Agent;
@@ -72,10 +78,12 @@ export class DirectHttpTransport {
     getToken: () => string;
     defaultTimeoutMs: number;
     tlsOpts: Record<string, unknown>;
+    encrypt?: boolean;
   }) {
     this.getToken = opts.getToken;
     this.defaultTimeoutMs = opts.defaultTimeoutMs;
     this.tlsOpts = opts.tlsOpts;
+    this.encrypt = Boolean(opts.encrypt);
   }
 
   setBaseUrl(baseUrl: string): void {
@@ -125,10 +133,26 @@ export class DirectHttpTransport {
     return opts;
   }
 
+  private encryptReqBody(body: Buffer, reqNonce: string): Buffer {
+    if (!this.encrypt || body.length === 0) return body;
+    const { key, nonce } = deriveHttpReqKey(this.getToken(), reqNonce, "");
+    return chacha20Xor(key, nonce, body);
+  }
+
+  private decryptRespBody(body: Buffer, reqNonce: string, respNonce: string | null, op: string): Buffer {
+    if (!this.encrypt || body.length === 0) return body;
+    if (!respNonce) {
+      throw new OpsletError(ErrorCode.UNAUTHORIZED, "missing HTTP response nonce", op);
+    }
+    const { key, nonce } = deriveHttpRespKey(this.getToken(), reqNonce, respNonce, "");
+    return chacha20Xor(key, nonce, body);
+  }
+
   private signHttpReqHeaders(
     method: string,
     u: URL,
     contentSha256Hex: string,
+    reqNonceHex?: string,
   ): { headers: Record<string, string>; reqNonce: string; reqPath: string; rawQuery: string } {
     const reqPath = u.pathname || "/";
     const rawQuery = u.search ? u.search.slice(1) : "";
@@ -140,6 +164,8 @@ export class DirectHttpTransport {
       "",
       contentSha256Hex,
       adjustedWallMs(this.clockOffsetMs),
+      reqNonceHex,
+      this.encrypt,
     );
     return { headers, reqNonce: nonce, reqPath, rawQuery };
   }
@@ -154,7 +180,7 @@ export class DirectHttpTransport {
     actualBodySha256Hex: string | undefined,
     op: string,
     allowRetry: boolean,
-  ): { retrySkew: boolean; contentSha256: string | null } {
+  ): { retrySkew: boolean; contentSha256: string | null; respNonce: string | null } {
     const vr = verifyHttpResp(
       this.getToken(),
       status,
@@ -167,14 +193,14 @@ export class DirectHttpTransport {
       getRespHeader(respHeaders, "x-opslet-ts"),
       getRespHeader(respHeaders, "x-opslet-nonce"),
       getRespHeader(respHeaders, "x-opslet-content-sha256"),
-      { actualBodySha256Hex },
+      { actualBodySha256Hex, expectedEncrypt: this.encrypt },
     );
     if (status === 401) {
       if (vr.ok && allowRetry) {
         const srvTs = parseU64Strict(getRespHeader(respHeaders, "x-opslet-server-ts"));
         if (srvTs !== null && vr.respTs !== null && srvTs === vr.respTs) {
           this.clockOffsetMs = srvTs - wallMs();
-          return { retrySkew: true, contentSha256: vr.contentSha256 };
+          return { retrySkew: true, contentSha256: vr.contentSha256, respNonce: vr.respNonce };
         }
       }
       throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op);
@@ -182,7 +208,7 @@ export class DirectHttpTransport {
     if (!vr.ok) {
       throw new OpsletError(ErrorCode.UNAUTHORIZED, "invalid HTTP response signature", op);
     }
-    return { retrySkew: false, contentSha256: vr.contentSha256 };
+    return { retrySkew: false, contentSha256: vr.contentSha256, respNonce: vr.respNonce };
   }
 
   async requestText(
@@ -201,16 +227,21 @@ export class DirectHttpTransport {
     const isHttps = u.protocol === "https:";
     const clientMod = isHttps ? https : http;
     const bodyBuf = opts.body !== undefined ? Buffer.from(opts.body, "utf8") : undefined;
-    const contentSha = bodyBuf ? sha256Hex(bodyBuf) : EMPTY_SHA256_HEX;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const signed = this.signHttpReqHeaders(opts.method, u, contentSha);
+      const reqNonce = genNonceHex();
+      const wireBody = bodyBuf !== undefined ? this.encryptReqBody(bodyBuf, reqNonce) : undefined;
+      const contentSha = wireBody ? sha256Hex(wireBody) : EMPTY_SHA256_HEX;
+      const signed = this.signHttpReqHeaders(opts.method, u, contentSha, reqNonce);
       const reqHeaders: Record<string, string> = {
         ...(opts.headers ?? {}),
         ...signed.headers,
       };
-      if (bodyBuf !== undefined) {
-        reqHeaders["Content-Length"] = String(bodyBuf.length);
+      if (wireBody !== undefined) {
+        if (this.encrypt && wireBody.length > 0) {
+          reqHeaders["Content-Type"] = "application/octet-stream";
+        }
+        reqHeaders["Content-Length"] = String(wireBody.length);
       }
 
       const rawResp = await new Promise<{
@@ -322,8 +353,8 @@ export class DirectHttpTransport {
         opts.signal?.addEventListener("abort", onAbort, { once: true });
 
         req.on("error", (err) => doneReject(err));
-        if (bodyBuf !== undefined) {
-          req.write(bodyBuf);
+        if (wireBody !== undefined) {
+          req.write(wireBody);
         }
         req.end();
       });
@@ -342,9 +373,15 @@ export class DirectHttpTransport {
       if (respCheck.retrySkew) {
         continue;
       }
+      const plainResp = this.decryptRespBody(
+        rawResp.body,
+        signed.reqNonce,
+        respCheck.respNonce,
+        opts.op,
+      );
       return {
         status: rawResp.status,
-        text: rawResp.body.toString("utf8"),
+        text: plainResp.toString("utf8"),
       };
     }
 
@@ -397,14 +434,17 @@ export class DirectHttpTransport {
     const clientMod = isHttps ? https : http;
     const bodyBuf =
       payload !== undefined ? Buffer.from(JSON.stringify(payload), "utf8") : Buffer.alloc(0);
-    const bodySha = bodyBuf.length > 0 ? sha256Hex(bodyBuf) : EMPTY_SHA256_HEX;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const signed = this.signHttpReqHeaders(method, url, bodySha);
+      const reqNonce = genNonceHex();
+      const wireBody = this.encryptReqBody(bodyBuf, reqNonce);
+      const bodySha = wireBody.length > 0 ? sha256Hex(wireBody) : EMPTY_SHA256_HEX;
+      const signed = this.signHttpReqHeaders(method, url, bodySha, reqNonce);
       const reqHeaders: Record<string, string> = { ...signed.headers };
       if (payload !== undefined) {
-        reqHeaders["Content-Type"] = "application/json";
-        reqHeaders["Content-Length"] = String(bodyBuf.length);
+        reqHeaders["Content-Type"] =
+          this.encrypt && wireBody.length > 0 ? "application/octet-stream" : "application/json";
+        reqHeaders["Content-Length"] = String(wireBody.length);
       }
 
       const { statusCode, respHeaders, respBuf } = await new Promise<{
@@ -488,8 +528,8 @@ export class DirectHttpTransport {
           );
         }, timeoutMs);
         req.on("error", finishReject);
-        if (bodyBuf.length > 0) {
-          req.end(bodyBuf);
+        if (wireBody.length > 0) {
+          req.end(wireBody);
         } else {
           req.end();
         }
@@ -510,7 +550,8 @@ export class DirectHttpTransport {
         continue;
       }
 
-      const rawText = respBuf.toString("utf8");
+      const plainResp = this.decryptRespBody(respBuf, signed.reqNonce, respCheck.respNonce, op);
+      const rawText = plainResp.toString("utf8");
       let parsed: Record<string, unknown> = {};
       try {
         const j = JSON.parse(rawText);
@@ -534,11 +575,27 @@ export class DirectHttpTransport {
       isStopped: () => boolean,
     ) => Promise<void>,
     idleTimeoutMs: number,
+    computeEncryptedSha?: (cipher: ChaCha20Stream) => Promise<string>,
   ): Promise<{ statusCode: number; parsed: Record<string, unknown>; rawText: string }> {
     const isHttps = url.protocol === "https:";
     const clientMod = isHttps ? https : http;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const signed = this.signHttpReqHeaders("PUT", url, segSha);
+      const reqNonce = genNonceHex();
+      let wireSha = segSha;
+      let txCipher: ChaCha20Stream | undefined;
+      if (this.encrypt && segLen > 0) {
+        const { key, nonce } = deriveHttpReqKey(this.getToken(), reqNonce, "");
+        if (!computeEncryptedSha) {
+          throw new OpsletError(
+            ErrorCode.INTERNAL_ERROR,
+            "missing encrypted SHA-256 computer for PUT segment",
+            "file.put",
+          );
+        }
+        wireSha = await computeEncryptedSha(new ChaCha20Stream(key, nonce));
+        txCipher = new ChaCha20Stream(key, nonce);
+      }
+      const signed = this.signHttpReqHeaders("PUT", url, wireSha, reqNonce);
       const reqHeaders: Record<string, string> = {
         "Content-Type": "application/octet-stream",
         "Content-Length": String(segLen),
@@ -690,7 +747,8 @@ export class DirectHttpTransport {
         const writeChunk = async (buf: Buffer): Promise<void> => {
           if (buf.length === 0 || stopPump || req.destroyed) return;
           resetIdle();
-          const ok = req.write(buf);
+          const wireBuf = txCipher ? txCipher.process(buf) : buf;
+          const ok = req.write(wireBuf);
           if (!ok) {
             await waitDrain();
           }
@@ -726,7 +784,13 @@ export class DirectHttpTransport {
         continue;
       }
 
-      const rawText = bodyBuf.toString("utf8");
+      const plainResp = this.decryptRespBody(
+        bodyBuf,
+        signed.reqNonce,
+        respCheck.respNonce,
+        "file.put",
+      );
+      const rawText = plainResp.toString("utf8");
       let parsed: Record<string, unknown> = {};
       try {
         const j = JSON.parse(rawText);
@@ -849,6 +913,7 @@ export class DirectHttpTransport {
       ) => Promise<void>,
       seekableSource: boolean,
       maxTotal?: number,
+      computeEncryptedSha?: (cipher: ChaCha20Stream) => Promise<string>,
     ): Promise<number> => {
       const segUrl = new URL(
         `${this.httpBase}/v1/file/upload/${encodeURIComponent(uploadId)}?offset=${segOffset}`,
@@ -860,7 +925,14 @@ export class DirectHttpTransport {
         }
         let resp: { statusCode: number; parsed: Record<string, unknown>; rawText: string };
         try {
-          resp = await this.putHttpSegment(segUrl, segLen, segSha, writeBody, idleTimeoutMs);
+          resp = await this.putHttpSegment(
+            segUrl,
+            segLen,
+            segSha,
+            writeBody,
+            idleTimeoutMs,
+            computeEncryptedSha,
+          );
         } catch (err) {
           lastErr = err;
           if (
@@ -950,24 +1022,48 @@ export class DirectHttpTransport {
           const ioBuf = Buffer.allocUnsafe(65536);
           while (offset < expectedSize) {
             const segLen = Math.min(segSize, expectedSize - offset);
-            const h = crypto.createHash("sha256");
-            let rem = segLen;
-            let pos = offset;
-            while (rem > 0) {
-              const { bytesRead } = await fh.read(ioBuf, 0, Math.min(ioBuf.length, rem), pos);
-              if (bytesRead <= 0) {
-                throw new OpsletError(
-                  ErrorCode.CONFLICT,
-                  "local source file truncated during upload",
-                  "file.put",
-                );
-              }
-              h.update(ioBuf.subarray(0, bytesRead));
-              pos += bytesRead;
-              rem -= bytesRead;
-            }
-            const segSha = h.digest("hex");
             const curStart = offset;
+            let segSha = "";
+            if (!this.encrypt) {
+              const h = crypto.createHash("sha256");
+              let rem = segLen;
+              let pos = curStart;
+              while (rem > 0) {
+                const { bytesRead } = await fh.read(ioBuf, 0, Math.min(ioBuf.length, rem), pos);
+                if (bytesRead <= 0) {
+                  throw new OpsletError(
+                    ErrorCode.CONFLICT,
+                    "local source file truncated during upload",
+                    "file.put",
+                  );
+                }
+                h.update(ioBuf.subarray(0, bytesRead));
+                pos += bytesRead;
+                rem -= bytesRead;
+              }
+              segSha = h.digest("hex");
+            }
+            const computeFileEncSha = this.encrypt
+              ? async (cipher: ChaCha20Stream): Promise<string> => {
+                  const h = crypto.createHash("sha256");
+                  let rem = segLen;
+                  let pos = curStart;
+                  while (rem > 0) {
+                    const { bytesRead } = await fh.read(ioBuf, 0, Math.min(ioBuf.length, rem), pos);
+                    if (bytesRead <= 0) {
+                      throw new OpsletError(
+                        ErrorCode.CONFLICT,
+                        "local source file truncated during upload",
+                        "file.put",
+                      );
+                    }
+                    h.update(cipher.process(ioBuf.subarray(0, bytesRead)));
+                    pos += bytesRead;
+                    rem -= bytesRead;
+                  }
+                  return h.digest("hex");
+                }
+              : undefined;
             offset = await uploadSegWithRetry(
               curStart,
               segLen,
@@ -996,6 +1092,7 @@ export class DirectHttpTransport {
               },
               true,
               expectedSize,
+              computeFileEncSha,
             );
           }
           const stEnd = await fh.stat();
@@ -1024,8 +1121,18 @@ export class DirectHttpTransport {
         while (offset < expectedSize) {
           const segLen = Math.min(segSize, expectedSize - offset);
           const slice = full.subarray(offset, offset + segLen);
-          const segSha = sha256Hex(slice);
+          const segSha = this.encrypt ? "" : sha256Hex(slice);
           const curStart = offset;
+          const computeMemEncSha = this.encrypt
+            ? async (cipher: ChaCha20Stream): Promise<string> => {
+                const h = crypto.createHash("sha256");
+                for (let p = 0; p < slice.length; p += 65536) {
+                  const end = Math.min(p + 65536, slice.length);
+                  h.update(cipher.process(slice.subarray(p, end)));
+                }
+                return h.digest("hex");
+              }
+            : undefined;
           offset = await uploadSegWithRetry(
             curStart,
             segLen,
@@ -1041,6 +1148,7 @@ export class DirectHttpTransport {
             },
             true,
             expectedSize,
+            computeMemEncSha,
           );
         }
         finalSize = expectedSize;
@@ -1051,8 +1159,18 @@ export class DirectHttpTransport {
         let chunks: Buffer[] = [];
         let accLen = 0;
         const flushStreamSeg = async (buf: Buffer): Promise<void> => {
-          const segSha = sha256Hex(buf);
+          const segSha = this.encrypt ? "" : sha256Hex(buf);
           const curStart = offset;
+          const computeStreamEncSha = this.encrypt
+            ? async (cipher: ChaCha20Stream): Promise<string> => {
+                const h = crypto.createHash("sha256");
+                for (let p = 0; p < buf.length; p += 65536) {
+                  const end = Math.min(p + 65536, buf.length);
+                  h.update(cipher.process(buf.subarray(p, end)));
+                }
+                return h.digest("hex");
+              }
+            : undefined;
           offset = await uploadSegWithRetry(
             curStart,
             buf.length,
@@ -1068,6 +1186,7 @@ export class DirectHttpTransport {
             },
             false,
             totalSize,
+            computeStreamEncSha,
           );
         };
         for await (const rawChunk of localSrc) {
@@ -1247,7 +1366,13 @@ export class DirectHttpTransport {
           if (opts.rangeHeader !== undefined && status === 416) {
             throw new OpsletError(ErrorCode.BAD_REQUEST, "range not satisfiable", "file.get");
           }
-          const text = errBuf.toString("utf8");
+          const plainErr = this.decryptRespBody(
+            errBuf,
+            signed.reqNonce,
+            respCheck.respNonce,
+            "file.get",
+          );
+          const text = plainErr.toString("utf8");
           try {
             const parsed = JSON.parse(text) as Record<string, unknown>;
             const errObj = (parsed.err ?? {}) as Record<string, unknown>;
@@ -1353,6 +1478,20 @@ export class DirectHttpTransport {
 
         const expectedChunkSha = headerCheck.contentSha256;
         const bodyHash = expectedChunkSha ? crypto.createHash("sha256") : undefined;
+        let rxCipher: ChaCha20Stream | undefined;
+        if (this.encrypt) {
+          if (!headerCheck.respNonce) {
+            res.destroy();
+            throw new OpsletError(ErrorCode.UNAUTHORIZED, "missing HTTP response nonce", "file.get");
+          }
+          const { key, nonce } = deriveHttpRespKey(
+            this.getToken(),
+            signed.reqNonce,
+            headerCheck.respNonce,
+            "",
+          );
+          rxCipher = new ChaCha20Stream(key, nonce);
+        }
         let received = 0;
 
         for await (const chunk of res) {
@@ -1368,7 +1507,8 @@ export class DirectHttpTransport {
               );
             }
             bodyHash?.update(buf);
-            await writer.write(buf);
+            const plainBuf = rxCipher ? rxCipher.process(buf) : buf;
+            await writer.write(plainBuf);
             received += buf.length;
             if (opts.onProgress) {
               await opts.onProgress(opts.progressBase + received, opts.progressTotal ?? totalSize);

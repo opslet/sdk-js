@@ -4,7 +4,7 @@
 import crypto from "node:crypto";
 
 import type { ConsoleHub } from "./console.js";
-import { logDebug, logWarn, type OpsletLogger } from "./logger.js";
+import { logDebug, logError, logWarn, type OpsletLogger } from "./logger.js";
 import {
   encodeFrame,
   ErrorCode,
@@ -22,9 +22,12 @@ import {
   isValidMqttPrefix,
   isValidNodeId,
   monoMs,
+  openMqttStatus,
   peekRecord,
   RecType,
   SEC_OVERHEAD,
+  SEC_STATUS_MAX_SIZE,
+  SEC_STATUS_MIN_SIZE,
   SecSession,
 } from "./sec.js";
 import { buildNodeTlsOptions, type TlsOptions } from "./tls.js";
@@ -305,10 +308,10 @@ export class MqttBridge {
   // Activation state machine
   // ------------------------------------------------------------------
 
-  private ensureSecSession(nodeId: string): SecSession {
+  private ensureSecSession(nodeId: string, encrypt: boolean): SecSession {
     const existing = this.nodeSec.get(nodeId);
-    if (existing) return existing;
-    if (this.nodeSec.size >= MAX_RATE_LIMIT_ENTRIES) {
+    if (existing && existing.encrypt === encrypt) return existing;
+    if (!existing && this.nodeSec.size >= MAX_RATE_LIMIT_ENTRIES) {
       const now = monoMs();
       for (const [nid, sec] of Array.from(this.nodeSec.entries())) {
         if (
@@ -324,7 +327,7 @@ export class MqttBridge {
         throw new OpsletError(ErrorCode.INTERNAL_ERROR, "MQTT session table is full");
       }
     }
-    const created = new SecSession({ isAgent: false });
+    const created = new SecSession({ isAgent: false, encrypt });
     this.nodeSec.set(nodeId, created);
     return created;
   }
@@ -376,7 +379,18 @@ export class MqttBridge {
     try {
       const sk = await this.hub.resolveSecret(nodeId);
       if (!sk || epoch !== this.connectionEpoch) return;
-      const sec = this.ensureSecSession(nodeId);
+      let encrypt: boolean;
+      try {
+        encrypt = await this.hub.resolveEncrypt(nodeId);
+      } catch (err) {
+        logError(this.logger, "resolveEncrypt failed during MQTT activation", {
+          nodeId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+      if (epoch !== this.connectionEpoch) return;
+      const sec = this.ensureSecSession(nodeId, encrypt);
       this.pendingReactivation.delete(nodeId);
       if (!(await this.performHandshake(nodeId, sec, sk, epoch))) return;
       if (epoch !== this.connectionEpoch || this.nodeSec.get(nodeId) !== sec) return;
@@ -949,14 +963,41 @@ export class MqttBridge {
 
   private async handleStatus(nodeId: string, payload: Buffer): Promise<void> {
     if (payload.length > MAX_MQTT_CTRL_BYTES) return;
+    let encrypt: boolean;
+    try {
+      encrypt = await this.hub.resolveEncrypt(nodeId);
+    } catch (err) {
+      logError(this.logger, "resolveEncrypt failed handling MQTT status", {
+        nodeId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    let jsonText: string;
+    if (encrypt) {
+      if (payload.length < SEC_STATUS_MIN_SIZE || payload.length > SEC_STATUS_MAX_SIZE) {
+        return;
+      }
+      const sk = await this.hub.resolveSecret(nodeId);
+      if (!sk) return;
+      const fullTopic = `${this.prefix}/${nodeId}/status`;
+      const plain = openMqttStatus(sk, fullTopic, payload);
+      if (!plain) return;
+      jsonText = plain.toString("utf8");
+    } else {
+      jsonText = payload.toString("utf8");
+    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(payload.toString("utf8"));
+      parsed = JSON.parse(jsonText);
     } catch {
       return;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     const info = parsed as Record<string, unknown>;
+    if (encrypt && info.node_id !== nodeId) {
+      return;
+    }
     if (info.online === true) {
       const sec = this.nodeSec.get(nodeId);
       if (!this.registeredNodes.has(nodeId) || !sec || !sec.isReady) {
@@ -964,10 +1005,11 @@ export class MqttBridge {
         return;
       }
       // Never reset an existing session on an unauthenticated broadcast: probe instead.
+      // Trigger probe first so the newly created probe/timer records this online signal.
+      this.triggerLivenessProbe(nodeId);
       if (this.activeProbes.has(nodeId) || this.delayedProbeTimers.has(nodeId)) {
         this.onlineDuringProbe.add(nodeId);
       }
-      this.triggerLivenessProbe(nodeId);
       return;
     }
     if (info.online === false) {

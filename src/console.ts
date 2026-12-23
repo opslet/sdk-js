@@ -53,6 +53,7 @@ export type TransportType = "http" | "ws" | "mqtt";
 export type SecretProvider = (
   nodeId: string,
 ) => string | null | undefined | Promise<string | null | undefined>;
+export type EncryptProvider = (nodeId: string) => boolean | Promise<boolean>;
 export type NodeEventCallback = (node: NodeHandle) => void | Promise<void>;
 
 const MAX_PENDING_HTTP_MSGS = 256;
@@ -69,6 +70,10 @@ function mergeMetadata(target: Record<string, unknown>, source: Record<string, u
 export interface ConsoleHubOptions {
   token?: string;
   secretProvider?: SecretProvider;
+  /** Default payload encryption flag for all nodes when encryptProvider is not set (default: false). */
+  encrypt?: boolean;
+  /** Per-node payload encryption policy resolver (takes precedence over encrypt). */
+  encryptProvider?: EncryptProvider;
   pollIntervalMs?: number;
   longPollMs?: number;
   rpcTimeoutMs?: number;
@@ -758,6 +763,8 @@ export class NodeHandle {
 export class ConsoleHub {
   private readonly secretToken?: string;
   private readonly secretProviderFn?: SecretProvider;
+  private readonly encryptDefault: boolean;
+  private readonly encryptProviderFn?: EncryptProvider;
   public readonly logger?: OpsletLogger;
   public readonly httpNonceCache = new HttpNonceCache();
   public readonly pollIntervalMs: number;
@@ -784,6 +791,11 @@ export class ConsoleHub {
     }
     this.secretToken = options.token;
     this.secretProviderFn = options.secretProvider;
+    if (options.encrypt !== undefined && typeof options.encrypt !== "boolean") {
+      throw new OpsletError(ErrorCode.BAD_REQUEST, "encrypt must be a boolean");
+    }
+    this.encryptDefault = options.encrypt ?? false;
+    this.encryptProviderFn = options.encryptProvider;
     this.logger = options.logger;
     this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 5000);
     this.longPollMs = Math.max(0, Math.min(25000, options.longPollMs ?? 0));
@@ -822,6 +834,20 @@ export class ConsoleHub {
       return typeof sk === "string" && sk.length > 0 ? sk : null;
     }
     return this.secretToken && this.secretToken.length > 0 ? this.secretToken : null;
+  }
+
+  async resolveEncrypt(nodeId: string): Promise<boolean> {
+    if (this.encryptProviderFn) {
+      const val = await this.encryptProviderFn(nodeId);
+      if (typeof val !== "boolean") {
+        throw new OpsletError(
+          ErrorCode.INTERNAL_ERROR,
+          `encryptProvider must return boolean for node ${nodeId}`,
+        );
+      }
+      return val;
+    }
+    return this.encryptDefault;
   }
 
   onNodeOnline(cb: NodeEventCallback): () => void {

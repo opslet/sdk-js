@@ -70,6 +70,7 @@ export {
   ConsoleHub,
   NodeHandle,
   type SecretProvider,
+  type EncryptProvider,
   type ConsoleHubOptions,
   type NodeEventCallback,
   type StagedFile,

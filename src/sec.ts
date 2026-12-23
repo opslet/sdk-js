@@ -6,16 +6,21 @@ import { performance } from "node:perf_hooks";
 
 export const SEC_MAGIC = Buffer.from("OS", "ascii");
 export const SEC_VER_ALG = 0x11;
+export const SEC_VER_ALG_AEAD = 0x12;
 export const SEC_HDR_SIZE = 20;
 export const SEC_MAC_SIZE = 16;
 export const SEC_OVERHEAD = SEC_HDR_SIZE + SEC_MAC_SIZE; // 36
 export const SEC_NONCE_SIZE = 16;
+export const SEC_AEAD_NONCE_SIZE = 12;
 export const SEC_KEY_SIZE = 32;
 export const SEC_MAX_NODE_ID_LEN = 127;
+export const SEC_STATUS_MIN_SIZE = 37;
+export const SEC_STATUS_MAX_SIZE = 1024;
 
 export const EMPTY_SHA256_HEX =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 export const HTTP_SCHEME = "OPSLET-HMAC-SHA256";
+export const HTTP_SCHEME_ENC = "OPSLET-HMAC-SHA256-ENC";
 
 export const HTTP_WINDOW_MS = 300_000;
 export const NONCE_TTL_MS = 600_000;
@@ -29,6 +34,7 @@ export enum RecType {
   AUTH_RESET = 0x03,
   DATA_CTRL = 0x04,
   DATA_FRAME = 0x05,
+  STATUS = 0x06,
 }
 
 export enum HttpVerifyStatus {
@@ -96,11 +102,101 @@ export function hkdfExpand(prk: Buffer, info: Buffer, length: number): Buffer {
   return Buffer.concat(chunks, produced).subarray(0, length);
 }
 
+export class ChaCha20Stream {
+  private readonly cipher: crypto.Cipher;
+  private readonly maxBytes: number;
+  private processedBytes = 0;
+
+  constructor(key: Buffer, nonce12: Buffer, initialCounter = 0) {
+    if (key.length !== SEC_KEY_SIZE) {
+      throw new Error("ChaCha20 key must be 32 bytes");
+    }
+    if (nonce12.length !== SEC_AEAD_NONCE_SIZE) {
+      throw new Error("ChaCha20 nonce must be 12 bytes");
+    }
+    if (!Number.isInteger(initialCounter) || initialCounter < 0 || initialCounter > 0xffffffff) {
+      throw new Error("ChaCha20 initial counter out of uint32 range");
+    }
+    const iv16 = Buffer.allocUnsafe(16);
+    iv16.writeUInt32LE(initialCounter >>> 0, 0);
+    nonce12.copy(iv16, 4);
+    this.cipher = crypto.createCipheriv("chacha20", key, iv16);
+    this.maxBytes = (0x100000000 - initialCounter) * 64;
+  }
+
+  process(chunk: Buffer | Uint8Array): Buffer {
+    if (chunk.byteLength === 0) return Buffer.alloc(0);
+    if (this.processedBytes + chunk.byteLength > this.maxBytes) {
+      throw new Error("ChaCha20 32-bit block counter overflow");
+    }
+    this.processedBytes += chunk.byteLength;
+    return this.cipher.update(chunk);
+  }
+}
+
+export function chacha20Xor(
+  key: Buffer,
+  nonce12: Buffer,
+  data: Buffer | Uint8Array,
+  initialCounter = 0,
+): Buffer {
+  if (data.byteLength === 0) return Buffer.alloc(0);
+  return new ChaCha20Stream(key, nonce12, initialCounter).process(data);
+}
+
+export function aeadSeal(
+  key: Buffer,
+  nonce12: Buffer,
+  aad: Buffer,
+  plaintext: Buffer | Uint8Array,
+): { ciphertext: Buffer; tag: Buffer } {
+  if (key.length !== SEC_KEY_SIZE) {
+    throw new Error("AEAD key must be 32 bytes");
+  }
+  if (nonce12.length !== SEC_AEAD_NONCE_SIZE) {
+    throw new Error("AEAD nonce must be 12 bytes");
+  }
+  const cipher = crypto.createCipheriv("chacha20-poly1305", key, nonce12, {
+    authTagLength: SEC_MAC_SIZE,
+  }) as crypto.CipherGCM;
+  cipher.setAAD(aad);
+  const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return { ciphertext: ct, tag };
+}
+
+export function aeadOpen(
+  key: Buffer,
+  nonce12: Buffer,
+  aad: Buffer,
+  ciphertext: Buffer | Uint8Array,
+  tag: Buffer | Uint8Array,
+): Buffer | null {
+  if (
+    key.length !== SEC_KEY_SIZE ||
+    nonce12.length !== SEC_AEAD_NONCE_SIZE ||
+    tag.byteLength !== SEC_MAC_SIZE
+  ) {
+    return null;
+  }
+  try {
+    const decipher = crypto.createDecipheriv("chacha20-poly1305", key, nonce12, {
+      authTagLength: SEC_MAC_SIZE,
+    }) as crypto.DecipherGCM;
+    decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch {
+    return null;
+  }
+}
+
 export function deriveSessionKeys(
   sk: string | Buffer,
   nonceInit: Buffer,
   nonceResp: Buffer,
   channelId: string,
+  encrypt = false,
 ): { sid: bigint; kC2a: Buffer; kA2c: Buffer } {
   if (nonceInit.length !== SEC_NONCE_SIZE || nonceResp.length !== SEC_NONCE_SIZE) {
     throw new Error("invalid handshake nonce length");
@@ -110,7 +206,8 @@ export function deriveSessionKeys(
     throw new Error("empty secret key");
   }
   const prk = hkdfExtract(Buffer.concat([nonceInit, nonceResp]), skBytes);
-  const info = Buffer.from(`opslet-sec-v1|${channelId}`, "utf8");
+  const label = encrypt ? "opslet-sec-v1-aead" : "opslet-sec-v1";
+  const info = Buffer.from(`${label}|${channelId}`, "utf8");
   const okm = hkdfExpand(prk, info, 72);
   let sid = okm.readBigUInt64BE(0);
   if (sid === 0n) sid = 1n;
@@ -118,6 +215,51 @@ export function deriveSessionKeys(
     sid,
     kC2a: Buffer.from(okm.subarray(8, 40)),
     kA2c: Buffer.from(okm.subarray(40, 72)),
+  };
+}
+
+export function deriveHttpReqKey(
+  sk: string | Buffer,
+  reqNonceHex: string,
+  nodeId = "",
+): { key: Buffer; nonce: Buffer } {
+  if (!isLowerHex(reqNonceHex, 32)) {
+    throw new Error("invalid reqNonceHex: expected 32 lowercase hex chars");
+  }
+  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
+  if (skBytes.length === 0) {
+    throw new Error("empty secret key");
+  }
+  const salt = Buffer.from(reqNonceHex, "hex");
+  const prk = hkdfExtract(salt, skBytes);
+  const info = Buffer.from(`opslet-http-enc-req-v1|${nodeId}`, "utf8");
+  const okm = hkdfExpand(prk, info, 44);
+  return {
+    key: Buffer.from(okm.subarray(0, 32)),
+    nonce: Buffer.from(okm.subarray(32, 44)),
+  };
+}
+
+export function deriveHttpRespKey(
+  sk: string | Buffer,
+  reqNonceHex: string,
+  respNonceHex: string,
+  nodeId = "",
+): { key: Buffer; nonce: Buffer } {
+  if (!isLowerHex(reqNonceHex, 32) || !isLowerHex(respNonceHex, 32)) {
+    throw new Error("invalid HTTP nonce hex: expected 32 lowercase hex chars");
+  }
+  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
+  if (skBytes.length === 0) {
+    throw new Error("empty secret key");
+  }
+  const salt = Buffer.concat([Buffer.from(reqNonceHex, "hex"), Buffer.from(respNonceHex, "hex")]);
+  const prk = hkdfExtract(salt, skBytes);
+  const info = Buffer.from(`opslet-http-enc-resp-v1|${nodeId}`, "utf8");
+  const okm = hkdfExpand(prk, info, 44);
+  return {
+    key: Buffer.from(okm.subarray(0, 32)),
+    nonce: Buffer.from(okm.subarray(32, 44)),
   };
 }
 
@@ -212,12 +354,26 @@ export function parseU64Strict(s: string | null | undefined): number | null {
   return num;
 }
 
-export function parseAuthSig(hdrVal: string | null | undefined): string | null {
+export function parseAuthSigEx(
+  hdrVal: string | null | undefined,
+): { sig: string; encrypt: boolean } | null {
   if (!hdrVal) return null;
-  const prefix = `${HTTP_SCHEME} `;
-  if (!hdrVal.startsWith(prefix)) return null;
-  const sig = hdrVal.slice(prefix.length);
-  return isLowerHex(sig, 64) ? sig : null;
+  const encPrefix = `${HTTP_SCHEME_ENC} `;
+  if (hdrVal.startsWith(encPrefix)) {
+    const sig = hdrVal.slice(encPrefix.length);
+    return isLowerHex(sig, 64) ? { sig, encrypt: true } : null;
+  }
+  const plainPrefix = `${HTTP_SCHEME} `;
+  if (hdrVal.startsWith(plainPrefix)) {
+    const sig = hdrVal.slice(plainPrefix.length);
+    return isLowerHex(sig, 64) ? { sig, encrypt: false } : null;
+  }
+  return null;
+}
+
+export function parseAuthSig(hdrVal: string | null | undefined): string | null {
+  const parsed = parseAuthSigEx(hdrVal);
+  return parsed && !parsed.encrypt ? parsed.sig : null;
 }
 
 export function genNonceHex(): string {
@@ -243,6 +399,7 @@ export function signHttpReq(
   reqTs: number,
   reqNonceHex: string,
   contentSha256Hex: string,
+  encrypt = false,
 ): string {
   const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
   if (skBytes.length === 0) {
@@ -269,7 +426,7 @@ export function signHttpReq(
   }
   const canonical = Buffer.from(
     [
-      "opslet-http-req-v1",
+      encrypt ? "opslet-http-req-enc-v1" : "opslet-http-req-v1",
       method.toUpperCase(),
       path,
       rawQuery,
@@ -294,6 +451,7 @@ export function signHttpResp(
   respTs: number,
   respNonceHex: string,
   contentSha256Hex: string,
+  encrypt = false,
 ): string {
   const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
   if (skBytes.length === 0) {
@@ -326,7 +484,7 @@ export function signHttpResp(
   }
   const canonical = Buffer.from(
     [
-      "opslet-http-resp-v1",
+      encrypt ? "opslet-http-resp-enc-v1" : "opslet-http-resp-v1",
       String(Math.trunc(httpStatus)),
       method.toUpperCase(),
       path,
@@ -351,6 +509,7 @@ export interface HttpReqContext {
   reqContentSha256: string;
   reqTs: number;
   sk: string;
+  encrypt: boolean;
 }
 
 interface NonceEntry {
@@ -586,11 +745,23 @@ export function buildHttpReqHeaders(
   contentSha256Hex: string,
   reqTs: number,
   reqNonceHex?: string,
+  encrypt = false,
 ): { headers: Record<string, string>; nonce: string } {
   const nonce = reqNonceHex ?? genNonceHex();
-  const sig = signHttpReq(sk, method, path, rawQuery, nodeId, reqTs, nonce, contentSha256Hex);
+  const sig = signHttpReq(
+    sk,
+    method,
+    path,
+    rawQuery,
+    nodeId,
+    reqTs,
+    nonce,
+    contentSha256Hex,
+    encrypt,
+  );
+  const scheme = encrypt ? HTTP_SCHEME_ENC : HTTP_SCHEME;
   const headers: Record<string, string> = {
-    Authorization: `${HTTP_SCHEME} ${sig}`,
+    Authorization: `${scheme} ${sig}`,
     "X-Opslet-Ts": String(Math.trunc(reqTs)),
     "X-Opslet-Nonce": nonce,
     "X-Opslet-Content-Sha256": contentSha256Hex,
@@ -605,10 +776,11 @@ export function buildHttpRespHeaders(
   reqCtx: HttpReqContext,
   httpStatus: number,
   contentSha256Hex: string,
-  opts: { respTs?: number; includeServerTs?: boolean } = {},
+  opts: { respTs?: number; respNonceHex?: string; includeServerTs?: boolean } = {},
 ): Record<string, string> {
   const ts = opts.respTs !== undefined ? Math.trunc(opts.respTs) : wallMs();
-  const nonce = genNonceHex();
+  const nonce = opts.respNonceHex ?? genNonceHex();
+  const enc = Boolean(reqCtx.encrypt);
   const sig = signHttpResp(
     reqCtx.sk,
     httpStatus,
@@ -620,12 +792,14 @@ export function buildHttpRespHeaders(
     ts,
     nonce,
     contentSha256Hex,
+    enc,
   );
+  const scheme = enc ? HTTP_SCHEME_ENC : HTTP_SCHEME;
   const headers: Record<string, string> = {
     "X-Opslet-Ts": String(ts),
     "X-Opslet-Nonce": nonce,
     "X-Opslet-Content-Sha256": contentSha256Hex,
-    "X-Opslet-Sig": `${HTTP_SCHEME} ${sig}`,
+    "X-Opslet-Sig": `${scheme} ${sig}`,
   };
   if (opts.includeServerTs) {
     headers["X-Opslet-Server-Ts"] = String(ts);
@@ -649,15 +823,18 @@ export function verifyHttpReq(
     serverMonoMs?: number;
     nonceCache?: HttpNonceCache;
     scopeKey?: string;
+    expectedEncrypt?: boolean;
   } = {},
 ): { status: HttpVerifyStatus; ctx: HttpReqContext | null } {
   if (!sk) {
     return { status: HttpVerifyStatus.ERR_FORMAT, ctx: null };
   }
-  const providedSig = parseAuthSig(hdrAuth);
+  const parsedAuth = parseAuthSigEx(hdrAuth);
+  const expectedEnc = Boolean(opts.expectedEncrypt);
   const reqTs = parseU64Strict(hdrTs);
   if (
-    providedSig === null ||
+    parsedAuth === null ||
+    parsedAuth.encrypt !== expectedEnc ||
     reqTs === null ||
     !hdrNonce ||
     !isLowerHex(hdrNonce, 32) ||
@@ -678,11 +855,12 @@ export function verifyHttpReq(
       reqTs,
       hdrNonce,
       hdrContentSha256,
+      expectedEnc,
     );
   } catch {
     return { status: HttpVerifyStatus.ERR_FORMAT, ctx: null };
   }
-  if (!ctEqual(providedSig, expectedSig)) {
+  if (!ctEqual(parsedAuth.sig, expectedSig)) {
     return { status: HttpVerifyStatus.ERR_SIG, ctx: null };
   }
 
@@ -695,6 +873,7 @@ export function verifyHttpReq(
     reqContentSha256: hdrContentSha256,
     reqTs,
     sk,
+    encrypt: expectedEnc,
   };
 
   const nowW = opts.serverWallMs !== undefined ? Math.trunc(opts.serverWallMs) : wallMs();
@@ -733,20 +912,22 @@ export function verifyHttpResp(
   hdrTs: string | null | undefined,
   hdrNonce: string | null | undefined,
   hdrContentSha256: string | null | undefined,
-  opts: { actualBodySha256Hex?: string } = {},
-): { ok: boolean; respTs: number | null; contentSha256: string | null } {
-  const providedSig = parseAuthSig(hdrSig);
+  opts: { actualBodySha256Hex?: string; expectedEncrypt?: boolean } = {},
+): { ok: boolean; respTs: number | null; contentSha256: string | null; respNonce: string | null } {
+  const parsedAuth = parseAuthSigEx(hdrSig);
+  const expectedEnc = Boolean(opts.expectedEncrypt);
   const respTs = parseU64Strict(hdrTs);
   if (
     !sk ||
-    providedSig === null ||
+    parsedAuth === null ||
+    parsedAuth.encrypt !== expectedEnc ||
     respTs === null ||
     !hdrNonce ||
     !isLowerHex(hdrNonce, 32) ||
     !hdrContentSha256 ||
     !isLowerHex(hdrContentSha256, 64)
   ) {
-    return { ok: false, respTs: null, contentSha256: null };
+    return { ok: false, respTs: null, contentSha256: null, respNonce: null };
   }
 
   let expectedSig: string;
@@ -762,12 +943,13 @@ export function verifyHttpResp(
       respTs,
       hdrNonce,
       hdrContentSha256,
+      expectedEnc,
     );
   } catch {
-    return { ok: false, respTs: null, contentSha256: null };
+    return { ok: false, respTs: null, contentSha256: null, respNonce: null };
   }
-  if (!ctEqual(providedSig, expectedSig)) {
-    return { ok: false, respTs: null, contentSha256: null };
+  if (!ctEqual(parsedAuth.sig, expectedSig)) {
+    return { ok: false, respTs: null, contentSha256: null, respNonce: null };
   }
 
   if (opts.actualBodySha256Hex !== undefined) {
@@ -775,11 +957,11 @@ export function verifyHttpResp(
       !isLowerHex(opts.actualBodySha256Hex, 64) ||
       !ctEqual(opts.actualBodySha256Hex, hdrContentSha256)
     ) {
-      return { ok: false, respTs: null, contentSha256: null };
+      return { ok: false, respTs: null, contentSha256: null, respNonce: null };
     }
   }
 
-  return { ok: true, respTs, contentSha256: hdrContentSha256 };
+  return { ok: true, respTs, contentSha256: hdrContentSha256, respNonce: hdrNonce };
 }
 
 // =========================================================================
@@ -823,6 +1005,7 @@ export class ReplayWindow {
 }
 
 export interface SecRecord {
+  verAlg: number;
   flags: number;
   sid: bigint;
   seq: bigint;
@@ -831,7 +1014,9 @@ export interface SecRecord {
 
 export function peekRecord(data: Buffer): SecRecord | null {
   if (data.length < SEC_OVERHEAD) return null;
-  if (data[0] !== 0x4f || data[1] !== 0x53 || data[2] !== SEC_VER_ALG) return null;
+  if (data[0] !== 0x4f || data[1] !== 0x53) return null;
+  const verAlg = data[2];
+  if (verAlg !== SEC_VER_ALG && verAlg !== SEC_VER_ALG_AEAD) return null;
   const flags = data[3];
   if ((flags & 0xf8) !== 0 || flags < RecType.AUTH_INIT || flags > RecType.DATA_FRAME) {
     return null;
@@ -839,11 +1024,30 @@ export function peekRecord(data: Buffer): SecRecord | null {
   const sid = data.readBigUInt64BE(4);
   const seq = data.readBigUInt64BE(12);
   return {
+    verAlg,
     flags,
     sid,
     seq,
     payload: data.subarray(SEC_HDR_SIZE, data.length - SEC_MAC_SIZE),
   };
+}
+
+function buildAeadAad(aad: string | Buffer, hdr20: Buffer): Buffer {
+  const aadBytes = typeof aad === "string" ? Buffer.from(aad, "utf8") : aad;
+  if (aadBytes.length > 0xffff) {
+    throw new Error("AAD exceeds 65535 bytes");
+  }
+  const out = Buffer.allocUnsafe(2 + aadBytes.length + hdr20.length);
+  out.writeUInt16BE(aadBytes.length, 0);
+  aadBytes.copy(out, 2);
+  hdr20.copy(out, 2 + aadBytes.length);
+  return out;
+}
+
+function makeAeadNonce(seq: bigint): Buffer {
+  const nonce = Buffer.alloc(SEC_AEAD_NONCE_SIZE, 0);
+  nonce.writeBigUInt64BE(seq, 4);
+  return nonce;
 }
 
 function computeRecMac(key: Buffer, aad: string | Buffer, hdrAndPayload: Buffer): Buffer {
@@ -867,6 +1071,7 @@ export function sealRecord(
   key: Buffer,
   aad: string | Buffer,
   payload: Buffer,
+  verAlg = SEC_VER_ALG,
 ): Buffer {
   if (key.length === 0) {
     throw new Error("key must be non-empty");
@@ -874,7 +1079,7 @@ export function sealRecord(
   const out = Buffer.allocUnsafe(SEC_HDR_SIZE + payload.length + SEC_MAC_SIZE);
   out[0] = 0x4f;
   out[1] = 0x53;
-  out[2] = SEC_VER_ALG;
+  out[2] = verAlg & 0xff;
   out[3] = flags & 0xff;
   out.writeBigUInt64BE(sid, 4);
   out.writeBigUInt64BE(seq, 12);
@@ -890,6 +1095,109 @@ export function verifyRecordMac(data: Buffer, key: Buffer, aad: string | Buffer)
   if (data.length < SEC_OVERHEAD) return false;
   const expected = computeRecMac(key, aad, data.subarray(0, data.length - SEC_MAC_SIZE));
   return crypto.timingSafeEqual(expected, data.subarray(data.length - SEC_MAC_SIZE));
+}
+
+export function sealRecordAead(
+  flags: number,
+  sid: bigint,
+  seq: bigint,
+  key: Buffer,
+  aad: string | Buffer,
+  plaintext: Buffer,
+): Buffer {
+  const hdr = Buffer.allocUnsafe(SEC_HDR_SIZE);
+  hdr[0] = 0x4f;
+  hdr[1] = 0x53;
+  hdr[2] = SEC_VER_ALG_AEAD;
+  hdr[3] = flags & 0xff;
+  hdr.writeBigUInt64BE(sid, 4);
+  hdr.writeBigUInt64BE(seq, 12);
+  const { ciphertext, tag } = aeadSeal(key, makeAeadNonce(seq), buildAeadAad(aad, hdr), plaintext);
+  return Buffer.concat([hdr, ciphertext, tag]);
+}
+
+export function openRecordAead(data: Buffer, key: Buffer, aad: string | Buffer): Buffer | null {
+  if (data.length < SEC_OVERHEAD) return null;
+  if (data[0] !== 0x4f || data[1] !== 0x53 || data[2] !== SEC_VER_ALG_AEAD) return null;
+  const hdr = data.subarray(0, SEC_HDR_SIZE);
+  const seq = data.readBigUInt64BE(12);
+  const ct = data.subarray(SEC_HDR_SIZE, data.length - SEC_MAC_SIZE);
+  const tag = data.subarray(data.length - SEC_MAC_SIZE);
+  return aeadOpen(key, makeAeadNonce(seq), buildAeadAad(aad, hdr), ct, tag);
+}
+
+export function sealMqttStatus(
+  sk: string | Buffer,
+  fullStatusTopic: string,
+  plaintext: Buffer | Uint8Array | string,
+  salt?: Buffer,
+): Buffer {
+  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
+  if (skBytes.length === 0) {
+    throw new Error("sk must be non-empty");
+  }
+  if (!fullStatusTopic) {
+    throw new Error("fullStatusTopic must be non-empty");
+  }
+  const ptBuf = typeof plaintext === "string" ? Buffer.from(plaintext, "utf8") : Buffer.from(plaintext);
+  if (ptBuf.length === 0) {
+    throw new Error("MQTT status plaintext must be non-empty");
+  }
+  if (SEC_OVERHEAD + ptBuf.length > SEC_STATUS_MAX_SIZE) {
+    throw new Error("MQTT status payload exceeds maximum size");
+  }
+  const statusSalt = salt ?? crypto.randomBytes(SEC_NONCE_SIZE);
+  if (statusSalt.length !== SEC_NONCE_SIZE) {
+    throw new Error("status salt must be 16 bytes");
+  }
+  const prk = hkdfExtract(statusSalt, skBytes);
+  const info = Buffer.from(`opslet-mqtt-status-v1-aead|${fullStatusTopic}`, "utf8");
+  const okm = hkdfExpand(prk, info, 44);
+  const kStatus = okm.subarray(0, 32);
+  const nonce12 = okm.subarray(32, 44);
+  const hdr = Buffer.allocUnsafe(SEC_HDR_SIZE);
+  hdr[0] = 0x4f;
+  hdr[1] = 0x53;
+  hdr[2] = SEC_VER_ALG_AEAD;
+  hdr[3] = RecType.STATUS;
+  statusSalt.copy(hdr, 4);
+  const { ciphertext, tag } = aeadSeal(
+    kStatus,
+    nonce12,
+    buildAeadAad(`mqtt:status:${fullStatusTopic}`, hdr),
+    ptBuf,
+  );
+  return Buffer.concat([hdr, ciphertext, tag]);
+}
+
+export function openMqttStatus(
+  sk: string | Buffer,
+  fullStatusTopic: string,
+  pkt: Buffer,
+): Buffer | null {
+  if (!fullStatusTopic || pkt.length < SEC_STATUS_MIN_SIZE || pkt.length > SEC_STATUS_MAX_SIZE) {
+    return null;
+  }
+  if (
+    pkt[0] !== 0x4f ||
+    pkt[1] !== 0x53 ||
+    pkt[2] !== SEC_VER_ALG_AEAD ||
+    pkt[3] !== RecType.STATUS
+  ) {
+    return null;
+  }
+  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
+  if (skBytes.length === 0) return null;
+  const hdr = pkt.subarray(0, SEC_HDR_SIZE);
+  const statusSalt = pkt.subarray(4, SEC_HDR_SIZE);
+  const prk = hkdfExtract(statusSalt, skBytes);
+  const info = Buffer.from(`opslet-mqtt-status-v1-aead|${fullStatusTopic}`, "utf8");
+  const okm = hkdfExpand(prk, info, 44);
+  const kStatus = okm.subarray(0, 32);
+  const nonce12 = okm.subarray(32, 44);
+  const ct = pkt.subarray(SEC_HDR_SIZE, pkt.length - SEC_MAC_SIZE);
+  const tag = pkt.subarray(pkt.length - SEC_MAC_SIZE);
+  return aeadOpen(kStatus, nonce12, buildAeadAad(`mqtt:status:${fullStatusTopic}`, hdr), ct, tag);
 }
 
 interface SessionKeys {
@@ -913,6 +1221,7 @@ interface PendingSlot {
 
 export class SecSession {
   public readonly isAgent: boolean;
+  public readonly encrypt: boolean;
   private active: SessionKeys | null = null;
   private activeNonceInit: Buffer | null = null;
   private prev: SessionKeys | null = null;
@@ -924,8 +1233,13 @@ export class SecSession {
   private hsNonceInit: Buffer = Buffer.alloc(0);
   public hsStartedMs = 0;
 
-  constructor(opts: { isAgent: boolean }) {
+  constructor(opts: { isAgent: boolean; encrypt?: boolean }) {
     this.isAgent = opts.isAgent;
+    this.encrypt = Boolean(opts.encrypt);
+  }
+
+  get expectedVerAlg(): number {
+    return this.encrypt ? SEC_VER_ALG_AEAD : SEC_VER_ALG;
   }
 
   private hasSeenInitNonce(nonce: Buffer): boolean {
@@ -1002,7 +1316,7 @@ export class SecSession {
     const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
     if (skBytes.length === 0 || !this.active) return false;
     const rec = peekRecord(pkt);
-    if (!rec || rec.flags !== RecType.AUTH_RESET || rec.seq !== 0n) return false;
+    if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_RESET || rec.seq !== 0n) return false;
     if (rec.sid === 0n || rec.sid !== this.active.sid) return false;
     if (rec.payload.length !== SEC_NONCE_SIZE) return false;
     return verifyRecordMac(pkt, skBytes, rxAad);
@@ -1022,7 +1336,7 @@ export class SecSession {
     }
     const nonceInit = crypto.randomBytes(SEC_NONCE_SIZE);
     const payload = Buffer.concat([nonceInit, Buffer.from([nidBytes.length]), nidBytes]);
-    const pkt = sealRecord(RecType.AUTH_INIT, 0n, 0n, skBytes, txAad, payload);
+    const pkt = sealRecord(RecType.AUTH_INIT, 0n, 0n, skBytes, txAad, payload, this.expectedVerAlg);
     this.hsInFlight = true;
     this.hsNonceInit = nonceInit;
     this.hsStartedMs = nowMs ?? monoMs();
@@ -1055,7 +1369,7 @@ export class SecSession {
     const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
     if (skBytes.length === 0) return null;
     const rec = peekRecord(pkt);
-    if (!rec || rec.flags !== RecType.AUTH_INIT || rec.sid !== 0n || rec.seq !== 0n) {
+    if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_INIT || rec.sid !== 0n || rec.seq !== 0n) {
       return null;
     }
     if (rec.payload.length < SEC_NONCE_SIZE + 1) return null;
@@ -1103,7 +1417,13 @@ export class SecSession {
     }
 
     const nonceResp = crypto.randomBytes(SEC_NONCE_SIZE);
-    const { sid, kC2a, kA2c } = deriveSessionKeys(skBytes, nonceInit, nonceResp, channelId);
+    const { sid, kC2a, kA2c } = deriveSessionKeys(
+      skBytes,
+      nonceInit,
+      nonceResp,
+      channelId,
+      this.encrypt,
+    );
     const respPkt = sealRecord(
       RecType.AUTH_RESP,
       sid,
@@ -1111,6 +1431,7 @@ export class SecSession {
       skBytes,
       txAad,
       Buffer.concat([nonceInit, nonceResp]),
+      this.expectedVerAlg,
     );
     const nextKeys: SessionKeys = {
       sid,
@@ -1150,7 +1471,7 @@ export class SecSession {
     const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
     if (skBytes.length === 0) return false;
     const rec = peekRecord(pkt);
-    if (!rec || rec.flags !== RecType.AUTH_RESP || rec.sid === 0n || rec.seq !== 0n) {
+    if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_RESP || rec.sid === 0n || rec.seq !== 0n) {
       return false;
     }
     if (rec.payload.length !== SEC_NONCE_SIZE * 2) return false;
@@ -1161,7 +1482,13 @@ export class SecSession {
     if (nonceInit.length !== this.hsNonceInit.length || !crypto.timingSafeEqual(nonceInit, this.hsNonceInit)) {
       return false;
     }
-    const { sid, kC2a, kA2c } = deriveSessionKeys(skBytes, Buffer.from(nonceInit), Buffer.from(nonceResp), channelId);
+    const { sid, kC2a, kA2c } = deriveSessionKeys(
+      skBytes,
+      Buffer.from(nonceInit),
+      Buffer.from(nonceResp),
+      channelId,
+      this.encrypt,
+    );
     if (sid !== rec.sid) return false;
     if (this.active) {
       this.prev = this.active;
@@ -1184,7 +1511,7 @@ export class SecSession {
     return true;
   }
 
-  static buildReset(sk: string | Buffer, txAad: string, unknownSid: bigint): Buffer {
+  static buildReset(sk: string | Buffer, txAad: string, unknownSid: bigint, encrypt = false): Buffer {
     const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
     if (skBytes.length === 0) {
       throw new Error("sk must be non-empty");
@@ -1193,7 +1520,8 @@ export class SecSession {
       throw new Error("unknownSid must be a non-zero uint64");
     }
     const nonce = crypto.randomBytes(SEC_NONCE_SIZE);
-    return sealRecord(RecType.AUTH_RESET, unknownSid, 0n, skBytes, txAad, nonce);
+    const verAlg = encrypt ? SEC_VER_ALG_AEAD : SEC_VER_ALG;
+    return sealRecord(RecType.AUTH_RESET, unknownSid, 0n, skBytes, txAad, nonce, verAlg);
   }
 
   wrapData(recType: RecType, txAad: string, payload: Buffer): { pkt: Buffer; needRekey: boolean } {
@@ -1208,7 +1536,9 @@ export class SecSession {
     }
     const nextSeq = this.active.txSeq + 1n;
     const txKey = this.isAgent ? this.active.kA2c : this.active.kC2a;
-    const pkt = sealRecord(recType, this.active.sid, nextSeq, txKey, txAad, payload);
+    const pkt = this.encrypt
+      ? sealRecordAead(recType, this.active.sid, nextSeq, txKey, txAad, payload)
+      : sealRecord(recType, this.active.sid, nextSeq, txKey, txAad, payload);
     this.active.txSeq = nextSeq;
     return { pkt, needRekey: nextSeq >= REKEY_SEQ };
   }
@@ -1217,9 +1547,23 @@ export class SecSession {
     rxAad: string,
     pkt: Buffer,
     nowMs?: number,
-  ): { status: "ok" | "unknown_sid" | "err"; flags: number; payload: Buffer; sid: bigint } {
+  ): { status: "ok" | "unknown_sid" | "ver_mismatch" | "err"; flags: number; payload: Buffer; sid: bigint } {
+    if (
+      pkt.length >= SEC_OVERHEAD &&
+      pkt[0] === 0x4f &&
+      pkt[1] === 0x53 &&
+      pkt[2] !== this.expectedVerAlg
+    ) {
+      return { status: "ver_mismatch", flags: pkt[3]!, payload: Buffer.alloc(0), sid: 0n };
+    }
     const rec = peekRecord(pkt);
-    if (!rec || (rec.flags !== RecType.DATA_CTRL && rec.flags !== RecType.DATA_FRAME)) {
+    if (!rec) {
+      return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: 0n };
+    }
+    if (rec.verAlg !== this.expectedVerAlg) {
+      return { status: "ver_mismatch", flags: rec.flags, payload: Buffer.alloc(0), sid: rec.sid };
+    }
+    if (rec.flags !== RecType.DATA_CTRL && rec.flags !== RecType.DATA_FRAME) {
       return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: 0n };
     }
     if (rec.sid === 0n || rec.seq === 0n) {
@@ -1235,13 +1579,21 @@ export class SecSession {
       this.prevExpiresMs = 0;
     }
 
+    const openSlot = (rxKey: Buffer): Buffer | null => {
+      if (this.encrypt) {
+        return openRecordAead(pkt, rxKey, rxAad);
+      }
+      return verifyRecordMac(pkt, rxKey, rxAad) ? rec.payload : null;
+    };
+
     for (const slot of this.pendingSlots) {
       if (rec.sid === slot.keys.sid) {
         const rxKey = this.isAgent ? slot.keys.kC2a : slot.keys.kA2c;
         if (!slot.keys.rxWin.check(rec.seq)) {
           return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: rec.sid };
         }
-        if (!verifyRecordMac(pkt, rxKey, rxAad)) {
+        const pt = openSlot(rxKey);
+        if (pt === null) {
           return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: rec.sid };
         }
         slot.keys.rxWin.accept(rec.seq);
@@ -1255,7 +1607,7 @@ export class SecSession {
         this.active = slot.keys;
         this.activeNonceInit = slot.nonceInit;
         this.pendingSlots = [];
-        return { status: "ok", flags: rec.flags, payload: rec.payload, sid: rec.sid };
+        return { status: "ok", flags: rec.flags, payload: pt, sid: rec.sid };
       }
     }
 
@@ -1264,11 +1616,12 @@ export class SecSession {
       if (!this.active.rxWin.check(rec.seq)) {
         return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: rec.sid };
       }
-      if (!verifyRecordMac(pkt, rxKey, rxAad)) {
+      const pt = openSlot(rxKey);
+      if (pt === null) {
         return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: rec.sid };
       }
       this.active.rxWin.accept(rec.seq);
-      return { status: "ok", flags: rec.flags, payload: rec.payload, sid: rec.sid };
+      return { status: "ok", flags: rec.flags, payload: pt, sid: rec.sid };
     }
 
     if (this.prev && rec.sid === this.prev.sid) {
@@ -1276,11 +1629,12 @@ export class SecSession {
       if (!this.prev.rxWin.check(rec.seq)) {
         return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: rec.sid };
       }
-      if (!verifyRecordMac(pkt, rxKey, rxAad)) {
+      const pt = openSlot(rxKey);
+      if (pt === null) {
         return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: rec.sid };
       }
       this.prev.rxWin.accept(rec.seq);
-      return { status: "ok", flags: rec.flags, payload: rec.payload, sid: rec.sid };
+      return { status: "ok", flags: rec.flags, payload: pt, sid: rec.sid };
     }
 
     return { status: "unknown_sid", flags: 0, payload: Buffer.alloc(0), sid: rec.sid };

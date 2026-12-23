@@ -66,6 +66,7 @@ new DirectClient(
     logger?: OpsletLogger;              // 可选诊断日志钩子
     wsPingIntervalMs?: number;          // 可选 WS ping 保活间隔（毫秒，默认 0 关闭）
     onDisconnect?: (reason: string) => void; // WS 意外断开回调
+    encrypt?: boolean;                  // 启用可选载荷加密（默认 false；直接基于内置 node:crypto，零新增依赖）
   },
 )
 ```
@@ -159,6 +160,8 @@ try {
 new ConsoleHub({
   token?: string;
   secretProvider?: (nodeId: string) => string | null | undefined | Promise<string | null | undefined>;
+  encrypt?: boolean;              // 未提供 encryptProvider 时的默认载荷加密开关（默认 false）
+  encryptProvider?: (nodeId: string) => boolean | Promise<boolean>; // 按节点动态解析加密开关（fail-closed）
   pollIntervalMs?: number;        // 默认 5000，最小 100
   longPollMs?: number;            // 默认 0，范围 0..25000
   rpcTimeoutMs?: number;          // 默认 30000

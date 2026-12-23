@@ -66,6 +66,7 @@ new DirectClient(
     logger?: OpsletLogger;              // Optional diagnostic logger hook
     wsPingIntervalMs?: number;          // Optional WS ping keepalive interval in ms (default: 0, disabled)
     onDisconnect?: (reason: string) => void; // Callback on unexpected WS disconnect
+    encrypt?: boolean;                  // Enable optional payload encryption (default: false; uses built-in node:crypto)
   },
 )
 ```
@@ -159,6 +160,8 @@ Exposes readonly properties `taskId: string` and `streamId: number`, with the fo
 new ConsoleHub({
   token?: string;
   secretProvider?: (nodeId: string) => string | null | undefined | Promise<string | null | undefined>;
+  encrypt?: boolean;              // Default payload encryption flag when encryptProvider is unset (default: false)
+  encryptProvider?: (nodeId: string) => boolean | Promise<boolean>; // Per-node encryption resolver (fail-closed)
   pollIntervalMs?: number;        // Default: 5000, minimum: 100
   longPollMs?: number;            // Default: 0, range: 0..25000
   rpcTimeoutMs?: number;          // Default: 30000

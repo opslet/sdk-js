@@ -36,7 +36,14 @@ import {
   RemoteTask,
   spawnStreamTask,
 } from "./remoteTask.js";
-import { HANDSHAKE_TIMEOUT_MS, monoMs, peekRecord, RecType, SecSession } from "./sec.js";
+import {
+  HANDSHAKE_TIMEOUT_MS,
+  monoMs,
+  peekRecord,
+  RecType,
+  SEC_OVERHEAD,
+  SecSession,
+} from "./sec.js";
 import { buildNodeTlsOptions, type TlsOptions } from "./tls.js";
 import {
   DEFAULT_STREAM_CHUNK_SIZE,
@@ -78,6 +85,8 @@ export interface DirectClientOptions {
   wsPingIntervalMs?: number;
   /** Optional callback invoked when an active WebSocket connection drops unexpectedly. */
   onDisconnect?: (reason: string) => void;
+  /** Enable optional end-to-end payload encryption (default: false). */
+  encrypt?: boolean;
 }
 
 function buildWsUrl(baseUrl: string): string {
@@ -107,6 +116,7 @@ export class DirectClient {
   private readonly logger?: OpsletLogger;
   private readonly wsPingIntervalMs: number;
   private readonly onDisconnectCb?: (reason: string) => void;
+  private readonly encrypt: boolean;
   private readonly httpTransport: DirectHttpTransport;
 
   private activeTransportMode?: "http" | "ws";
@@ -166,10 +176,15 @@ export class DirectClient {
         ? Math.max(0, Math.trunc(options.wsPingIntervalMs))
         : 0;
     this.onDisconnectCb = options.onDisconnect;
+    if (options.encrypt !== undefined && typeof options.encrypt !== "boolean") {
+      throw new OpsletError(ErrorCode.BAD_REQUEST, "encrypt must be a boolean");
+    }
+    this.encrypt = options.encrypt ?? false;
     this.httpTransport = new DirectHttpTransport({
       getToken: () => this.secretToken,
       defaultTimeoutMs: this.timeoutMs,
       tlsOpts: this.tlsOpts,
+      encrypt: this.encrypt,
     });
   }
 
@@ -241,7 +256,7 @@ export class DirectClient {
   }
 
   private async performWsHandshake(ws: WebSocket): Promise<SecSession> {
-    const sec = new SecSession({ isAgent: false });
+    const sec = new SecSession({ isAgent: false, encrypt: this.encrypt });
     const initPkt = sec.buildInit(this.secretToken, "ws-dir:c2a", "");
     const hsTimeoutMs = Math.min(this.timeoutMs, HANDSHAKE_TIMEOUT_MS);
 
@@ -421,16 +436,33 @@ export class DirectClient {
   }
 
   private attachWsHandlers(ws: WebSocket): void {
+    let closed = false;
     ws.on("message", (data: RawData, isBinary: boolean) => {
       const buf = rawDataToBuffer(data);
       this.dispatchChain = this.dispatchChain
         .then(async () => {
-          if (this.ws !== ws || !this.wsSec) return;
+          if (closed || this.ws !== ws || !this.wsSec) return;
           if (!isBinary) {
+            closed = true;
             ws.close(4401, "binary required");
             return;
           }
+          if (
+            buf.length >= SEC_OVERHEAD &&
+            buf[0] === 0x4f &&
+            buf[1] === 0x53 &&
+            buf[2] !== this.wsSec.expectedVerAlg
+          ) {
+            closed = true;
+            ws.close(4401, "encryption mode mismatch");
+            return;
+          }
           const rec = peekRecord(buf);
+          if (rec && rec.verAlg !== this.wsSec.expectedVerAlg) {
+            closed = true;
+            ws.close(4401, "encryption mode mismatch");
+            return;
+          }
           if (
             this.wsSec.hsInFlight &&
             monoMs() - this.wsSec.hsStartedMs >= HANDSHAKE_TIMEOUT_MS
@@ -439,11 +471,17 @@ export class DirectClient {
           }
           if (rec && rec.flags === RecType.AUTH_RESP && this.wsSec.hsInFlight) {
             if (!this.wsSec.handleResp(this.secretToken, "ws-dir:a2c", "ws-dir", buf)) {
+              closed = true;
               ws.close(4401, "invalid rekey response");
             }
             return;
           }
           const unwrapped = this.wsSec.unwrapData("ws-dir:a2c", buf);
+          if (unwrapped.status === "ver_mismatch") {
+            closed = true;
+            ws.close(4401, "encryption mode mismatch");
+            return;
+          }
           if (unwrapped.status !== "ok") {
             logDebug(this.logger, "dropped invalid WS security record", {
               status: unwrapped.status,
@@ -478,6 +516,7 @@ export class DirectClient {
     });
 
     ws.on("close", () => {
+      closed = true;
       if (this.ws !== ws) return;
       this.stopWsKeepalive();
       this.ws = undefined;
@@ -491,6 +530,7 @@ export class DirectClient {
     });
 
     ws.on("error", (err) => {
+      closed = true;
       if (this.ws !== ws) return;
       this.stopWsKeepalive();
       this.ws = undefined;

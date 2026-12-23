@@ -7,7 +7,7 @@ import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket, type RawData } from "ws";
 
 import type { ConsoleHub } from "../console.js";
-import { logWarn } from "../logger.js";
+import { logError, logWarn } from "../logger.js";
 import {
   ErrorCode,
   makeRespErrEnvelope,
@@ -17,14 +17,20 @@ import {
 } from "../protocol.js";
 import {
   buildHttpRespHeaders,
+  ChaCha20Stream,
+  chacha20Xor,
   ctEqual,
+  deriveHttpReqKey,
+  deriveHttpRespKey,
   EMPTY_SHA256_HEX,
+  genNonceHex,
   HANDSHAKE_TIMEOUT_MS,
   type HttpReqContext,
   HttpVerifyStatus,
   isValidNodeId,
   peekRecord,
   RecType,
+  SEC_OVERHEAD,
   SecSession,
   sha256Hex,
   verifyHttpReq,
@@ -82,9 +88,10 @@ function sigHeaders(
   status: number,
   contentSha256Hex: string,
   includeServerTs = false,
+  respNonceHex?: string,
 ): Record<string, string> {
   if (!reqCtx) return {};
-  return buildHttpRespHeaders(reqCtx, status, contentSha256Hex, { includeServerTs });
+  return buildHttpRespHeaders(reqCtx, status, contentSha256Hex, { includeServerTs, respNonceHex });
 }
 
 function sendJson(
@@ -94,13 +101,22 @@ function sendJson(
   reqCtx: HttpReqContext | null = null,
   includeServerTs = false,
 ): void {
-  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  const plain = Buffer.from(JSON.stringify(payload), "utf8");
+  let wireBody: Buffer = plain;
+  let contentType = "application/json";
+  let respNonce: string | undefined;
+  if (reqCtx && reqCtx.encrypt && plain.length > 0) {
+    respNonce = genNonceHex();
+    const { key, nonce } = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
+    wireBody = chacha20Xor(key, nonce, plain);
+    contentType = "application/octet-stream";
+  }
   res.writeHead(status, {
-    "Content-Type": "application/json",
-    "Content-Length": String(body.length),
-    ...sigHeaders(reqCtx, status, sha256Hex(body), includeServerTs),
+    "Content-Type": contentType,
+    "Content-Length": String(wireBody.length),
+    ...sigHeaders(reqCtx, status, sha256Hex(wireBody), includeServerTs, respNonce),
   });
-  res.end(body);
+  res.end(wireBody);
 }
 
 function sendErr(
@@ -113,17 +129,26 @@ function sendErr(
   reqCtx: HttpReqContext | null = null,
   includeServerTs = false,
 ): void {
-  const body = Buffer.from(serializeEnvelope(makeRespErrEnvelope("-", op, code, msg)), "utf8");
+  const plain = Buffer.from(serializeEnvelope(makeRespErrEnvelope("-", op, code, msg)), "utf8");
+  let wireBody: Buffer = plain;
+  let contentType = "application/json";
+  let respNonce: string | undefined;
+  if (reqCtx && reqCtx.encrypt && plain.length > 0) {
+    respNonce = genNonceHex();
+    const { key, nonce } = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
+    wireBody = chacha20Xor(key, nonce, plain);
+    contentType = "application/octet-stream";
+  }
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "Content-Length": String(body.length),
-    ...sigHeaders(reqCtx, status, sha256Hex(body), includeServerTs),
+    "Content-Type": contentType,
+    "Content-Length": String(wireBody.length),
+    ...sigHeaders(reqCtx, status, sha256Hex(wireBody), includeServerTs, respNonce),
   };
   if (closeConn) {
     headers.Connection = "close";
   }
   res.writeHead(status, headers);
-  res.end(body);
+  res.end(wireBody);
 }
 
 async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -276,6 +301,18 @@ export function attachToServer(
       return;
     }
 
+    let expectEncrypt: boolean;
+    try {
+      expectEncrypt = await hub.resolveEncrypt(nodeId);
+    } catch (err) {
+      logError(hub.logger, "resolveEncrypt failed for reverse HTTP request", {
+        nodeId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      sendErr(res, 500, ErrorCode.INTERNAL_ERROR, "internal error", "sys.auth");
+      return;
+    }
+
     // Strict spec order: verify format, HMAC, window, and nonce BEFORE buffering POST body
     const vr = verifyHttpReq(
       sk,
@@ -291,6 +328,7 @@ export function attachToServer(
         actualBodySha256Hex: method === "POST" ? undefined : EMPTY_SHA256_HEX,
         nonceCache: hub.httpNonceCache,
         scopeKey: nodeId,
+        expectedEncrypt: expectEncrypt,
       },
     );
     if (vr.status !== HttpVerifyStatus.OK) {
@@ -346,6 +384,10 @@ export function attachToServer(
           reqCtx,
         );
         return;
+      }
+      if (reqCtx.encrypt && preReadBody.length > 0) {
+        const { key, nonce } = deriveHttpReqKey(reqCtx.sk, reqCtx.reqNonce, reqCtx.nodeId);
+        preReadBody = chacha20Xor(key, nonce, preReadBody);
       }
     }
 
@@ -515,6 +557,15 @@ export function attachToServer(
 
         let bufferedChunk: Buffer | undefined;
         let chunkSha: string;
+        let respNonce: string | undefined;
+        let respKey: Buffer | undefined;
+        let respIv: Buffer | undefined;
+        if (reqCtx.encrypt) {
+          respNonce = genNonceHex();
+          const derived = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
+          respKey = derived.key;
+          respIv = derived.nonce;
+        }
         if (length <= 1024 * 1024) {
           const parts: Buffer[] = [];
           const readBytes = await staged.streamRange(start, end, async (c) => {
@@ -525,12 +576,18 @@ export function attachToServer(
             sendErr(res, 409, ErrorCode.CONFLICT, "staged file truncated", "file.put", false, reqCtx);
             return;
           }
-          bufferedChunk = Buffer.concat(parts);
+          const plainChunk = Buffer.concat(parts);
+          bufferedChunk =
+            reqCtx.encrypt && respKey && respIv
+              ? chacha20Xor(respKey, respIv, plainChunk)
+              : plainChunk;
           chunkSha = sha256Hex(bufferedChunk);
         } else {
           const h = crypto.createHash("sha256");
+          const hashCipher =
+            reqCtx.encrypt && respKey && respIv ? new ChaCha20Stream(respKey, respIv) : undefined;
           const hashedBytes = await staged.streamRange(start, end, async (c) => {
-            h.update(c);
+            h.update(hashCipher ? hashCipher.process(c) : c);
             return true;
           });
           if (hashedBytes < length) {
@@ -547,7 +604,7 @@ export function attachToServer(
         if (freshPost.mtimeMs > 0) {
           baseHeaders["X-File-Mtime"] = String(freshPost.mtimeMs);
         }
-        Object.assign(baseHeaders, sigHeaders(reqCtx, respStatus, chunkSha));
+        Object.assign(baseHeaders, sigHeaders(reqCtx, respStatus, chunkSha, false, respNonce));
 
         res.writeHead(respStatus, baseHeaders);
 
@@ -563,6 +620,8 @@ export function attachToServer(
             await hub.notifyStagedProgress(staged, start + sentBytes);
           }
         } else {
+          const txCipher =
+            reqCtx.encrypt && respKey && respIv ? new ChaCha20Stream(respKey, respIv) : undefined;
           sentBytes = await staged.streamRange(start, end, async (chunk) => {
             if (res.destroyed || res.writableEnded) {
               return false;
@@ -570,7 +629,8 @@ export function attachToServer(
             if (chunk.length === 0) {
               return true;
             }
-            const ok = res.write(chunk);
+            const outChunk = txCipher ? txCipher.process(chunk) : chunk;
+            const ok = res.write(outChunk);
             if (!ok) {
               const canContinue = await new Promise<boolean>((resolve) => {
                 const onDrain = () => {
@@ -796,7 +856,7 @@ export function attachToServer(
       });
 
     // Authenticated reverse WS: Binary-only 2-step handshake + outer security record layer
-    const sec = new SecSession({ isAgent: false });
+    let sec: SecSession | undefined;
     let authedNodeId = "";
     let rxAad = "";
     let txAad = "";
@@ -820,6 +880,7 @@ export function attachToServer(
 
     const sendSecText = (text: string): Promise<void> => {
       const next = sendChain.then(() => {
+        if (!sec) throw new Error("security session not initialized");
         const { pkt } = sec.wrapData(RecType.DATA_CTRL, txAad, Buffer.from(text, "utf8"));
         return sendBinary(pkt);
       });
@@ -829,6 +890,7 @@ export function attachToServer(
 
     const sendSecBinary = (buf: Buffer): Promise<void> => {
       const next = sendChain.then(() => {
+        if (!sec) throw new Error("security session not initialized");
         const { pkt } = sec.wrapData(RecType.DATA_FRAME, txAad, buf);
         return sendBinary(pkt);
       });
@@ -862,6 +924,18 @@ export function attachToServer(
               ws.close(4401, "binary required");
               return;
             }
+            if (
+              sec &&
+              buf.length >= SEC_OVERHEAD &&
+              buf[0] === 0x4f &&
+              buf[1] === 0x53 &&
+              buf[2] !== sec.expectedVerAlg
+            ) {
+              closed = true;
+              clearTimeout(hsTimer);
+              ws.close(4401, "encryption mode mismatch");
+              return;
+            }
             const rec = peekRecord(buf);
             if (!rec) {
               if (!session) {
@@ -869,6 +943,12 @@ export function attachToServer(
                 clearTimeout(hsTimer);
                 ws.close(4401, "invalid security record");
               }
+              return;
+            }
+            if (sec && rec.verAlg !== sec.expectedVerAlg) {
+              closed = true;
+              clearTimeout(hsTimer);
+              ws.close(4401, "encryption mode mismatch");
               return;
             }
 
@@ -900,6 +980,29 @@ export function attachToServer(
                 }
                 return;
               }
+              if (!sec) {
+                let expectEncrypt: boolean;
+                try {
+                  expectEncrypt = await hub.resolveEncrypt(nid);
+                } catch (err) {
+                  logError(hub.logger, "resolveEncrypt failed for reverse WS", {
+                    nodeId: nid,
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                  closed = true;
+                  clearTimeout(hsTimer);
+                  ws.close(1011, "internal error");
+                  return;
+                }
+                if (closed) return;
+                sec = new SecSession({ isAgent: false, encrypt: expectEncrypt });
+                if (rec.verAlg !== sec.expectedVerAlg) {
+                  closed = true;
+                  clearTimeout(hsTimer);
+                  ws.close(4401, "encryption mode mismatch");
+                  return;
+                }
+              }
               const candidateRx = `ws-rev:a2c:${nid}`;
               const candidateTx = `ws-rev:c2a:${nid}`;
               const candidateCh = `ws-rev:${nid}`;
@@ -926,7 +1029,7 @@ export function attachToServer(
               return;
             }
 
-            if (!authedNodeId) {
+            if (!authedNodeId || !sec) {
               closed = true;
               clearTimeout(hsTimer);
               ws.close(4401, "handshake required");
@@ -934,6 +1037,12 @@ export function attachToServer(
             }
 
             const unwrapped = sec.unwrapData(rxAad, buf);
+            if (unwrapped.status === "ver_mismatch") {
+              closed = true;
+              clearTimeout(hsTimer);
+              ws.close(4401, "encryption mode mismatch");
+              return;
+            }
             if (unwrapped.status !== "ok") {
               if (!session) {
                 closed = true;

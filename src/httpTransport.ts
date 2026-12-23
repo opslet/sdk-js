@@ -203,7 +203,7 @@ export class DirectHttpTransport {
           return { retrySkew: true, contentSha256: vr.contentSha256, respNonce: vr.respNonce };
         }
       }
-      throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op);
+      throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op);
     }
     if (!vr.ok) {
       throw new OpsletError(ErrorCode.UNAUTHORIZED, "invalid HTTP response signature", op);
@@ -385,7 +385,7 @@ export class DirectHttpTransport {
       };
     }
 
-    throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", opts.op);
+    throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", opts.op);
   }
 
   async fetchLog(
@@ -409,7 +409,7 @@ export class DirectHttpTransport {
       env = parseEnvelope(resp.text);
     } catch {
       if (resp.status === 401) {
-        throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", "exec.log");
+        throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", "exec.log");
       }
       throw new OpsletError(
         ErrorCode.INTERNAL_ERROR,
@@ -563,7 +563,7 @@ export class DirectHttpTransport {
       }
       return { statusCode, parsed, rawText };
     }
-    throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op);
+    throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op);
   }
 
   private async putHttpSegment(
@@ -802,7 +802,7 @@ export class DirectHttpTransport {
       }
       return { statusCode, parsed, rawText };
     }
-    throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", "file.put");
+    throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", "file.put");
   }
 
   async putFile(
@@ -854,7 +854,7 @@ export class DirectHttpTransport {
         typeof errObj.msg === "string"
           ? errObj.msg
           : initResp.statusCode === 401
-            ? "unauthorized"
+            ? "unauthorized (check token and encrypt mode)"
             : `HTTP ${initResp.statusCode}`,
         "file.put",
       );
@@ -995,7 +995,7 @@ export class DirectHttpTransport {
           typeof errObj.msg === "string"
             ? errObj.msg
             : resp.statusCode === 401
-              ? "unauthorized"
+              ? "unauthorized (check token and encrypt mode)"
               : `HTTP ${resp.statusCode}`;
         const oerr = new OpsletError(code, msg, "file.put");
         if (
@@ -1385,14 +1385,14 @@ export class DirectHttpTransport {
               typeof errObj.msg === "string"
                 ? errObj.msg
                 : status === 401
-                  ? "unauthorized"
+                  ? "unauthorized (check token and encrypt mode)"
                   : `HTTP ${status}`,
               "file.get",
             );
           } catch (err) {
             if (err instanceof OpsletError) throw err;
             if (status === 401) {
-              throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", "file.get");
+              throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", "file.get");
             }
             throw new OpsletError(
               ErrorCode.INTERNAL_ERROR,
@@ -1573,7 +1573,7 @@ export class DirectHttpTransport {
         if (timer) clearTimeout(timer);
       }
     }
-    throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", "file.get");
+    throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", "file.get");
   }
 
   async getFile(

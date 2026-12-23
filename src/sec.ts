@@ -44,6 +44,7 @@ export enum HttpVerifyStatus {
   ERR_SKEW = -3,
   ERR_REPLAY = -4,
   ERR_BODY_HASH = -5,
+  ERR_MODE = -6,
 }
 
 export function wallMs(): number {
@@ -831,10 +832,14 @@ export function verifyHttpReq(
   }
   const parsedAuth = parseAuthSigEx(hdrAuth);
   const expectedEnc = Boolean(opts.expectedEncrypt);
+  if (parsedAuth === null) {
+    return { status: HttpVerifyStatus.ERR_FORMAT, ctx: null };
+  }
+  if (parsedAuth.encrypt !== expectedEnc) {
+    return { status: HttpVerifyStatus.ERR_MODE, ctx: null };
+  }
   const reqTs = parseU64Strict(hdrTs);
   if (
-    parsedAuth === null ||
-    parsedAuth.encrypt !== expectedEnc ||
     reqTs === null ||
     !hdrNonce ||
     !isLowerHex(hdrNonce, 32) ||

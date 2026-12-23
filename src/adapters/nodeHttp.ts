@@ -347,6 +347,13 @@ export function attachToServer(
           vr.ctx,
         );
       } else {
+        if (vr.status === HttpVerifyStatus.ERR_MODE) {
+          logWarn(hub.logger, "reverse HTTP encryption mode mismatch", {
+            nodeId,
+            path: subpath,
+            expectedEncrypt: expectEncrypt,
+          });
+        }
         sendErr(res, 401, ErrorCode.UNAUTHORIZED, "unauthorized", "sys.auth");
       }
       return;
@@ -931,9 +938,14 @@ export function attachToServer(
               buf[1] === 0x53 &&
               buf[2] !== sec.expectedVerAlg
             ) {
+              logWarn(hub.logger, "reverse WS protocol mode mismatch", {
+                nodeId: authedNodeId ?? headerNodeId,
+                got: buf[2],
+                expected: sec.expectedVerAlg,
+              });
               closed = true;
               clearTimeout(hsTimer);
-              ws.close(4401, "encryption mode mismatch");
+              ws.close(4401);
               return;
             }
             const rec = peekRecord(buf);
@@ -946,9 +958,14 @@ export function attachToServer(
               return;
             }
             if (sec && rec.verAlg !== sec.expectedVerAlg) {
+              logWarn(hub.logger, "reverse WS protocol mode mismatch", {
+                nodeId: authedNodeId ?? headerNodeId,
+                got: rec.verAlg,
+                expected: sec.expectedVerAlg,
+              });
               closed = true;
               clearTimeout(hsTimer);
-              ws.close(4401, "encryption mode mismatch");
+              ws.close(4401);
               return;
             }
 
@@ -997,9 +1014,14 @@ export function attachToServer(
                 if (closed) return;
                 sec = new SecSession({ isAgent: false, encrypt: expectEncrypt });
                 if (rec.verAlg !== sec.expectedVerAlg) {
+                  logWarn(hub.logger, "reverse WS protocol mode mismatch", {
+                    nodeId: nid,
+                    got: rec.verAlg,
+                    expected: sec.expectedVerAlg,
+                  });
                   closed = true;
                   clearTimeout(hsTimer);
-                  ws.close(4401, "encryption mode mismatch");
+                  ws.close(4401);
                   return;
                 }
               }
@@ -1038,9 +1060,13 @@ export function attachToServer(
 
             const unwrapped = sec.unwrapData(rxAad, buf);
             if (unwrapped.status === "ver_mismatch") {
+              logWarn(hub.logger, "reverse WS protocol mode mismatch", {
+                nodeId: authedNodeId,
+                expected: sec.expectedVerAlg,
+              });
               closed = true;
               clearTimeout(hsTimer);
-              ws.close(4401, "encryption mode mismatch");
+              ws.close(4401);
               return;
             }
             if (unwrapped.status !== "ok") {

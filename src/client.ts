@@ -280,15 +280,34 @@ export class DirectClient {
           return;
         }
         const buf = rawDataToBuffer(data);
+        if (
+          buf.length >= SEC_OVERHEAD &&
+          buf[0] === 0x4f &&
+          buf[1] === 0x53 &&
+          buf[2] !== sec.expectedVerAlg
+        ) {
+          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "encryption mode mismatch"));
+          return;
+        }
         if (!sec.handleResp(this.secretToken, "ws-dir:a2c", "ws-dir", buf)) {
-          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized"));
+          doneErr(
+            new OpsletError(
+              ErrorCode.UNAUTHORIZED,
+              "unauthorized (check token and encrypt mode)",
+            ),
+          );
           return;
         }
         doneOk();
       };
       const onClose = (code: number) => {
         if (code === 4401) {
-          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized"));
+          doneErr(
+            new OpsletError(
+              ErrorCode.UNAUTHORIZED,
+              "unauthorized (check token and encrypt mode)",
+            ),
+          );
         } else {
           doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake closed (${code})`));
         }
@@ -367,7 +386,12 @@ export class DirectClient {
             res.resume();
             sock.terminate();
             if (res.statusCode === 401 && want === "ws") {
-              reject(new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized"));
+              reject(
+                new OpsletError(
+                  ErrorCode.UNAUTHORIZED,
+                  "unauthorized (check token and encrypt mode)",
+                ),
+              );
             } else {
               reject(new Error(`WS handshake failed with HTTP ${res.statusCode}`));
             }
@@ -723,7 +747,11 @@ export class DirectClient {
         respEnv = parseEnvelope(resp.text);
       } catch {
         if (resp.status === 401) {
-          throw new OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op);
+          throw new OpsletError(
+            ErrorCode.UNAUTHORIZED,
+            "unauthorized (check token and encrypt mode)",
+            op,
+          );
         }
         throw new OpsletError(
           ErrorCode.INTERNAL_ERROR,

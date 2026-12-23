@@ -28,6 +28,7 @@ import {
   SEC_OVERHEAD,
   SEC_STATUS_MAX_SIZE,
   SEC_STATUS_MIN_SIZE,
+  SEC_VER_ALG_AEAD,
   SecSession,
 } from "./sec.js";
 import { buildNodeTlsOptions, type TlsOptions } from "./tls.js";
@@ -43,6 +44,7 @@ const AUTH_RESET_MIN_INTERVAL_MS = 1_000;
 const CTRL_PUBLISH_TIMEOUT_MS = 5_000;
 const MAX_NODE_DISPATCH_QUEUE = 256;
 const MAX_RATE_LIMIT_ENTRIES = 4096;
+const STATUS_MODE_MISMATCH_LOG_MS = 60_000;
 
 type InboundKind = "status" | "ctrlUp" | "streamUp";
 
@@ -109,6 +111,8 @@ export class MqttBridge {
   private readonly nodeSec = new Map<string, SecSession>();
   private readonly lastResetMs = new Map<string, number>();
   private readonly lastProbeMs = new Map<string, number>();
+  private lastStatusMismatchLogMs = 0;
+  private statusMismatchSuppressed = 0;
   private readonly activeProbes = new Map<string, symbol>();
   private readonly delayedProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Nodes that announced online:true while a liveness probe was already in flight. */
@@ -961,6 +965,41 @@ export class MqttBridge {
     }
   }
 
+  private logStatusModeMismatch(nodeId: string, expectedEncrypt: boolean): void {
+    const now = monoMs();
+    if (
+      this.lastStatusMismatchLogMs === 0 ||
+      now - this.lastStatusMismatchLogMs >= STATUS_MODE_MISMATCH_LOG_MS
+    ) {
+      logWarn(this.logger, "MQTT status encryption mode mismatch", {
+        nodeId,
+        expectedEncrypt,
+        suppressed: this.statusMismatchSuppressed,
+      });
+      this.lastStatusMismatchLogMs = now;
+      this.statusMismatchSuppressed = 0;
+    } else {
+      this.statusMismatchSuppressed += 1;
+    }
+  }
+
+  private looksLikePlainStatusJson(payload: Buffer): boolean {
+    if (payload.length < 2 || payload.length > SEC_STATUS_MAX_SIZE || payload[0] !== 0x7b) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(payload.toString("utf8"));
+      return (
+        Boolean(parsed) &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        typeof (parsed as Record<string, unknown>).online === "boolean"
+      );
+    } catch {
+      return false;
+    }
+  }
+
   private async handleStatus(nodeId: string, payload: Buffer): Promise<void> {
     if (payload.length > MAX_MQTT_CTRL_BYTES) return;
     let encrypt: boolean;
@@ -976,15 +1015,34 @@ export class MqttBridge {
     let jsonText: string;
     if (encrypt) {
       if (payload.length < SEC_STATUS_MIN_SIZE || payload.length > SEC_STATUS_MAX_SIZE) {
+        if (this.looksLikePlainStatusJson(payload)) {
+          this.logStatusModeMismatch(nodeId, true);
+        }
         return;
       }
       const sk = await this.hub.resolveSecret(nodeId);
       if (!sk) return;
       const fullTopic = `${this.prefix}/${nodeId}/status`;
       const plain = openMqttStatus(sk, fullTopic, payload);
-      if (!plain) return;
+      if (!plain) {
+        if (this.looksLikePlainStatusJson(payload)) {
+          this.logStatusModeMismatch(nodeId, true);
+        }
+        return;
+      }
       jsonText = plain.toString("utf8");
     } else {
+      if (
+        payload.length >= SEC_STATUS_MIN_SIZE &&
+        payload.length <= SEC_STATUS_MAX_SIZE &&
+        payload[0] === 0x4f &&
+        payload[1] === 0x53 &&
+        payload[2] === SEC_VER_ALG_AEAD &&
+        payload[3] === RecType.STATUS
+      ) {
+        this.logStatusModeMismatch(nodeId, false);
+        return;
+      }
       jsonText = payload.toString("utf8");
     }
     let parsed: unknown;

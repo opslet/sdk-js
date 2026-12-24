@@ -7,11 +7,15 @@ import fsp from "node:fs/promises";
 import {
   type ExecLogOptions,
   type ExecOptions,
+  type ConfirmReloadResult,
   type ExecResult,
   type GetFileOptions,
   normalizeExecLogOptions,
   normalizeExecOptions,
+  normalizeReloadOptions,
   type PutFileOptions,
+  type ReloadOptions,
+  type ReloadResult,
   type RemoteTask,
   spawnStreamTask,
 } from "./client.js";
@@ -416,6 +420,40 @@ export class NodeHandle {
 
   async ping(): Promise<Record<string, unknown>> {
     return this.rpc("sys.ping", {});
+  }
+
+  async reload(options: ReloadOptions = {}): Promise<ReloadResult> {
+    const norm = normalizeReloadOptions(options);
+    const data = await this.rpc(
+      "sys.reload",
+      { force: norm.force, confirm_timeout_sec: norm.confirm_timeout_sec },
+      norm.timeoutMs !== undefined ? { timeoutMs: norm.timeoutMs } : {},
+    );
+    return {
+      ok: Boolean(data.ok),
+      reloading: Boolean(data.reloading),
+      config_path: typeof data.config_path === "string" ? data.config_path : "",
+      confirm_timeout_sec:
+        typeof data.confirm_timeout_sec === "number"
+          ? data.confirm_timeout_sec
+          : norm.confirm_timeout_sec,
+      forced: Boolean(data.forced),
+      active_tasks: typeof data.active_tasks === "number" ? data.active_tasks : 0,
+      active_xfers: typeof data.active_xfers === "number" ? data.active_xfers : 0,
+    };
+  }
+
+  async confirmReload(options: { timeoutMs?: number } = {}): Promise<ConfirmReloadResult> {
+    const data = await this.rpc(
+      "sys.reload.confirm",
+      {},
+      options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {},
+    );
+    return {
+      ok: Boolean(data.ok),
+      confirmed: Boolean(data.confirmed),
+      reload_count: typeof data.reload_count === "number" ? data.reload_count : 0,
+    };
   }
 
   async execLog(taskId: string, options: ExecLogOptions = {}): Promise<Record<string, unknown>> {

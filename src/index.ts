@@ -53,6 +53,7 @@ export {
   DirectClient,
   RemoteTask,
   type ByteRangeOption,
+  type ConfirmReloadResult,
   type DirectClientOptions,
   type DirectTransportMode,
   type ExecLogOptions,
@@ -62,6 +63,8 @@ export {
   type OutputChunk,
   type PutFileOptions,
   type GetFileOptions,
+  type ReloadOptions,
+  type ReloadResult,
 } from "./client.js";
 export { type TlsOptions } from "./tls.js";
 export { type OpsletLogger } from "./logger.js";

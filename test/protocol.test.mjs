@@ -250,3 +250,104 @@ test("AtomicFileWriter commits atomically, supports rollback, and cleans up .tmp
     await fsp.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("DirectClient and NodeHandle reload / confirmReload RPC contracts", async () => {
+  const { DirectClient, ConsoleHub, NodeHandle } = await import("../dist/index.js");
+  const c = new DirectClient("http://127.0.0.1:18380", "tok");
+  await assert.rejects(() => c.reload({ confirmTimeoutSec: -1 }), (err) => {
+    return err.code === ErrorCode.BAD_REQUEST;
+  });
+  await assert.rejects(() => c.reload({ confirmTimeoutSec: 3601 }), (err) => {
+    return err.code === ErrorCode.BAD_REQUEST;
+  });
+  await assert.rejects(() => c.reload({ confirmTimeoutSec: 1.5 }), (err) => {
+    return err.code === ErrorCode.BAD_REQUEST;
+  });
+
+  const dcCalls = [];
+  c.rpc = async (op, data, opts) => {
+    dcCalls.push({ op, data, opts });
+    if (op === "sys.reload") {
+      return {
+        ok: true,
+        reloading: true,
+        config_path: "/etc/opslet.conf",
+        confirm_timeout_sec: data.confirm_timeout_sec,
+        forced: data.force,
+        active_tasks: 0,
+        active_xfers: 0,
+      };
+    }
+    return { ok: true, confirmed: true, reload_count: 2 };
+  };
+
+  const rDefault = await c.reload();
+  assert.deepEqual(dcCalls[0], {
+    op: "sys.reload",
+    data: { force: false, confirm_timeout_sec: 60 },
+    opts: {},
+  });
+  assert.equal(rDefault.reloading, true);
+  assert.equal(rDefault.confirm_timeout_sec, 60);
+
+  const rZero = await c.reload({ force: true, confirmTimeoutSec: 0, timeoutMs: 5000 });
+  assert.deepEqual(dcCalls[1], {
+    op: "sys.reload",
+    data: { force: true, confirm_timeout_sec: 0 },
+    opts: { timeoutMs: 5000 },
+  });
+  assert.equal(rZero.forced, true);
+  assert.equal(rZero.confirm_timeout_sec, 0);
+
+  const rMax = await c.reload({ confirmTimeoutSec: 3600 });
+  assert.equal(rMax.confirm_timeout_sec, 3600);
+
+  const rConf = await c.confirmReload({ timeoutMs: 4000 });
+  assert.deepEqual(dcCalls[3], {
+    op: "sys.reload.confirm",
+    data: {},
+    opts: { timeoutMs: 4000 },
+  });
+  assert.deepEqual(rConf, { ok: true, confirmed: true, reload_count: 2 });
+
+  const hub = new ConsoleHub({ token: "tok" });
+  try {
+    const nhCalls = [];
+    const node = new NodeHandle(hub, { nodeId: "n1" });
+    node.rpc = async (op, data, opts) => {
+      nhCalls.push({ op, data, opts });
+      if (op === "sys.reload") {
+        return {
+          ok: true,
+          reloading: true,
+          config_path: "",
+          confirm_timeout_sec: data.confirm_timeout_sec,
+          forced: data.force,
+          active_tasks: 1,
+          active_xfers: 0,
+        };
+      }
+      return { ok: true, confirmed: true, reload_count: 1 };
+    };
+    await assert.rejects(() => node.reload({ confirmTimeoutSec: 3601 }), (err) => {
+      return err.code === ErrorCode.BAD_REQUEST;
+    });
+    const nhRes = await node.reload({ force: true, confirmTimeoutSec: 30 });
+    assert.equal(nhRes.config_path, "");
+    assert.equal(nhRes.active_tasks, 1);
+    assert.deepEqual(nhCalls[0], {
+      op: "sys.reload",
+      data: { force: true, confirm_timeout_sec: 30 },
+      opts: {},
+    });
+    const nhConf = await node.confirmReload();
+    assert.deepEqual(nhConf, { ok: true, confirmed: true, reload_count: 1 });
+    assert.deepEqual(nhCalls[1], {
+      op: "sys.reload.confirm",
+      data: {},
+      opts: {},
+    });
+  } finally {
+    await hub.close();
+  }
+});

@@ -74,6 +74,54 @@ export {
   type PutFileOptions,
 };
 
+export interface ReloadOptions {
+  force?: boolean;
+  confirmTimeoutSec?: number;
+  timeoutMs?: number;
+}
+
+export interface ReloadResult {
+  ok: boolean;
+  reloading: boolean;
+  config_path: string;
+  confirm_timeout_sec: number;
+  forced: boolean;
+  active_tasks: number;
+  active_xfers: number;
+}
+
+export interface ConfirmReloadResult {
+  ok: boolean;
+  confirmed: boolean;
+  reload_count: number;
+}
+
+export function normalizeReloadOptions(options: ReloadOptions = {}): {
+  force: boolean;
+  confirm_timeout_sec: number;
+  timeoutMs?: number;
+} {
+  const force = Boolean(options.force ?? false);
+  const rawTimeout = options.confirmTimeoutSec ?? 60;
+  if (
+    typeof rawTimeout !== "number" ||
+    !Number.isSafeInteger(rawTimeout) ||
+    rawTimeout < 0 ||
+    rawTimeout > 3600
+  ) {
+    throw new OpsletError(
+      ErrorCode.BAD_REQUEST,
+      "confirmTimeoutSec must be an integer in 0..3600",
+      "sys.reload",
+    );
+  }
+  return {
+    force,
+    confirm_timeout_sec: rawTimeout,
+    timeoutMs: options.timeoutMs,
+  };
+}
+
 export type DirectTransportMode = "auto" | "http" | "ws";
 
 export interface DirectClientOptions {
@@ -801,6 +849,40 @@ export class DirectClient {
 
   async ping(): Promise<Record<string, unknown>> {
     return this.rpc("sys.ping", {});
+  }
+
+  async reload(options: ReloadOptions = {}): Promise<ReloadResult> {
+    const norm = normalizeReloadOptions(options);
+    const data = await this.rpc(
+      "sys.reload",
+      { force: norm.force, confirm_timeout_sec: norm.confirm_timeout_sec },
+      norm.timeoutMs !== undefined ? { timeoutMs: norm.timeoutMs } : {},
+    );
+    return {
+      ok: Boolean(data.ok),
+      reloading: Boolean(data.reloading),
+      config_path: typeof data.config_path === "string" ? data.config_path : "",
+      confirm_timeout_sec:
+        typeof data.confirm_timeout_sec === "number"
+          ? data.confirm_timeout_sec
+          : norm.confirm_timeout_sec,
+      forced: Boolean(data.forced),
+      active_tasks: typeof data.active_tasks === "number" ? data.active_tasks : 0,
+      active_xfers: typeof data.active_xfers === "number" ? data.active_xfers : 0,
+    };
+  }
+
+  async confirmReload(options: { timeoutMs?: number } = {}): Promise<ConfirmReloadResult> {
+    const data = await this.rpc(
+      "sys.reload.confirm",
+      {},
+      options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {},
+    );
+    return {
+      ok: Boolean(data.ok),
+      confirmed: Boolean(data.confirmed),
+      reload_count: typeof data.reload_count === "number" ? data.reload_count : 0,
+    };
   }
 
   async execLog(taskId: string, options: ExecLogOptions = {}): Promise<Record<string, unknown>> {

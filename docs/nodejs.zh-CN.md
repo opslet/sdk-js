@@ -130,6 +130,7 @@ try {
 | `ping(): Promise<Record<string, unknown>>` | 调用 `sys.ping` |
 | `reload(options?: ReloadOptions): Promise<ReloadResult>` | 调用 `sys.reload`（`{ force?, confirmTimeoutSec?, timeoutMs? }`；默认 `force=false`、`confirmTimeoutSec=60`，范围 `0..3600`，`0` 关闭自动回滚）；`NodeHandle` 同名支持 |
 | `confirmReload(options?: { timeoutMs? }): Promise<ConfirmReloadResult>` | 调用 `sys.reload.confirm` 显式确认待确认重载并取消回滚；`NodeHandle` 同名支持 |
+| `restart(options?: RestartOptions): Promise<RestartResult>` | 调用 `sys.restart`（`{ force?, timeoutMs? }`；默认 `force=false`）在预检通过后远程重启受控端进程；`NodeHandle` 同名支持 |
 | `rpc(op, data?, opts?): Promise<Record<string, unknown>>` | 发送通用控制面 RPC，`opts` 支持 `{ timeoutMs?, onReply? }` |
 | `execLog(taskId, options?): Promise<Record<string, unknown>>` | 拉取任务合并日志缓冲（`options` 支持 `{ offset?, limit? }`；HTTP 走 `GET /v1/tasks/{taskId}/log`，WS 走 `exec.log` RPC） |
 | `exec(cmdOrOpts: string \| ExecOptions): Promise<ExecResult>` | 执行命令或脚本。HTTP 模式且未传回调时使用同步 `exec.run`（`stream: false`）；其余情况走 `spawn` + `wait` |
@@ -191,7 +192,7 @@ new ConsoleHub({
 
 只读属性：`nodeId`、`transportType`（`"http" | "ws" | "mqtt"`）、`online`、`lastSeenMs`、`metadata`（浅拷贝）。
 
-方法与 `DirectClient` 对称：`rpc`、`info`、`ping`、`reload`、`confirmReload`、`execLog`、`exec`、`spawn`、`putFile`、`getFile`（`exec` 统一走流式执行；反向 HTTP 下 `putFile` 将文件暂存为 `StagedFile` 供受控端拉取，单节点待下发队列上限 `256` 条）。
+方法与 `DirectClient` 对称：`rpc`、`info`、`ping`、`reload`、`confirmReload`、`restart`、`execLog`、`exec`、`spawn`、`putFile`、`getFile`（`exec` 统一走流式执行；反向 HTTP 下 `putFile` 将文件暂存为 `StagedFile` 供受控端拉取，单节点待下发队列上限 `256` 条）。
 
 ---
 

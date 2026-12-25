@@ -96,6 +96,23 @@ export interface ConfirmReloadResult {
   reload_count: number;
 }
 
+export type RestartMode = "execv" | "win_service" | "win_spawn";
+
+export interface RestartOptions {
+  force?: boolean;
+  timeoutMs?: number;
+}
+
+export interface RestartResult {
+  ok: boolean;
+  restarting: boolean;
+  mode: RestartMode | string;
+  executable: string;
+  forced: boolean;
+  active_tasks: number;
+  active_xfers: number;
+}
+
 export function normalizeReloadOptions(options: ReloadOptions = {}): {
   force: boolean;
   confirm_timeout_sec: number;
@@ -882,6 +899,24 @@ export class DirectClient {
       ok: Boolean(data.ok),
       confirmed: Boolean(data.confirmed),
       reload_count: typeof data.reload_count === "number" ? data.reload_count : 0,
+    };
+  }
+
+  async restart(options: RestartOptions = {}): Promise<RestartResult> {
+    const force = Boolean(options.force ?? false);
+    const data = await this.rpc(
+      "sys.restart",
+      { force },
+      options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {},
+    );
+    return {
+      ok: Boolean(data.ok),
+      restarting: Boolean(data.restarting),
+      mode: typeof data.mode === "string" ? data.mode : "",
+      executable: typeof data.executable === "string" ? data.executable : "",
+      forced: Boolean(data.forced),
+      active_tasks: typeof data.active_tasks === "number" ? data.active_tasks : 0,
+      active_xfers: typeof data.active_xfers === "number" ? data.active_xfers : 0,
     };
   }
 

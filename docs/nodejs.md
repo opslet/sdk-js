@@ -130,6 +130,7 @@ try {
 | `ping(): Promise<Record<string, unknown>>` | Invokes `sys.ping` |
 | `reload(options?: ReloadOptions): Promise<ReloadResult>` | Invokes `sys.reload` (`{ force?, confirmTimeoutSec?, timeoutMs? }`; default `force=false`, `confirmTimeoutSec=60`, `0..3600`, `0` disables auto-rollback); also available on `NodeHandle` |
 | `confirmReload(options?: { timeoutMs? }): Promise<ConfirmReloadResult>` | Invokes `sys.reload.confirm` to confirm a pending reload and cancel auto-rollback; also available on `NodeHandle` |
+| `restart(options?: RestartOptions): Promise<RestartResult>` | Invokes `sys.restart` (`{ force?, timeoutMs? }`; default `force=false`) to run preflight checks and restart the remote agent process; also available on `NodeHandle` |
 | `rpc(op, data?, opts?): Promise<Record<string, unknown>>` | Sends a generic control-plane RPC; `opts` supports `{ timeoutMs?, onReply? }` |
 | `execLog(taskId, options?): Promise<Record<string, unknown>>` | Fetches a task's combined log buffer (`options` supports `{ offset?, limit? }`; uses `GET /v1/tasks/{taskId}/log` over HTTP, `exec.log` RPC over WS) |
 | `exec(cmdOrOpts: string \| ExecOptions): Promise<ExecResult>` | Runs a command or script. Uses synchronous `exec.run` (`stream: false`) in HTTP mode when no callbacks are passed; otherwise uses `spawn` + `wait` |
@@ -191,7 +192,7 @@ new ConsoleHub({
 
 Readonly properties: `nodeId`, `transportType` (`"http" | "ws" | "mqtt"`), `online`, `lastSeenMs`, `metadata` (shallow copy).
 
-Methods mirror `DirectClient`: `rpc`, `info`, `ping`, `reload`, `confirmReload`, `execLog`, `exec`, `spawn`, `putFile`, `getFile` (`exec` always uses streaming execution; over reverse HTTP, `putFile` stages the file as a `StagedFile` for the agent to pull, with a per-node pending outbound queue limit of `256` items).
+Methods mirror `DirectClient`: `rpc`, `info`, `ping`, `reload`, `confirmReload`, `restart`, `execLog`, `exec`, `spawn`, `putFile`, `getFile` (`exec` always uses streaming execution; over reverse HTTP, `putFile` stages the file as a `StagedFile` for the agent to pull, with a per-node pending outbound queue limit of `256` items).
 
 ---
 

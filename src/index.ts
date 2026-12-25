@@ -65,6 +65,9 @@ export {
   type GetFileOptions,
   type ReloadOptions,
   type ReloadResult,
+  type RestartMode,
+  type RestartOptions,
+  type RestartResult,
 } from "./client.js";
 export { type TlsOptions } from "./tls.js";
 export { type OpsletLogger } from "./logger.js";

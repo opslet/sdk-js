@@ -351,3 +351,65 @@ test("DirectClient and NodeHandle reload / confirmReload RPC contracts", async (
     await hub.close();
   }
 });
+
+test("DirectClient and NodeHandle restart RPC contracts", async () => {
+  const { DirectClient, ConsoleHub, NodeHandle } = await import("../dist/index.js");
+  const c = new DirectClient("http://127.0.0.1:18380", "tok");
+  const dcCalls = [];
+  c.rpc = async (op, data, opts) => {
+    dcCalls.push({ op, data, opts });
+    return {
+      ok: true,
+      restarting: true,
+      mode: "execv",
+      executable: "/usr/local/bin/opslet",
+      forced: Boolean(data.force),
+      active_tasks: 0,
+      active_xfers: 0,
+    };
+  };
+
+  const r1 = await c.restart();
+  assert.equal(r1.ok, true);
+  assert.equal(r1.restarting, true);
+  assert.equal(r1.mode, "execv");
+  assert.equal(r1.executable, "/usr/local/bin/opslet");
+  assert.equal(r1.forced, false);
+  assert.deepEqual(dcCalls[0], { op: "sys.restart", data: { force: false }, opts: {} });
+
+  const r2 = await c.restart({ force: true, timeoutMs: 25000 });
+  assert.equal(r2.forced, true);
+  assert.deepEqual(dcCalls[1], {
+    op: "sys.restart",
+    data: { force: true },
+    opts: { timeoutMs: 25000 },
+  });
+
+  const hub = new ConsoleHub({ token: "tok" });
+  try {
+    const nhCalls = [];
+    const node = new NodeHandle(hub, { nodeId: "n1" });
+    node.rpc = async (op, data, opts) => {
+      nhCalls.push({ op, data, opts });
+      return {
+        ok: true,
+        restarting: true,
+        mode: "win_service",
+        executable: "C:\\Program Files\\opslet\\opslet.exe",
+        forced: Boolean(data.force),
+        active_tasks: 1,
+        active_xfers: 0,
+      };
+    };
+    const nhRes = await node.restart({ force: true, timeoutMs: 20000 });
+    assert.equal(nhRes.mode, "win_service");
+    assert.equal(nhRes.active_tasks, 1);
+    assert.deepEqual(nhCalls[0], {
+      op: "sys.restart",
+      data: { force: true },
+      opts: { timeoutMs: 20000 },
+    });
+  } finally {
+    await hub.close();
+  }
+});

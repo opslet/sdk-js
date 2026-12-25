@@ -20,7 +20,7 @@ Official Node.js TypeScript client and Control Hub SDK (ESM-only) for `opslet`, 
 
 ## Requirements
 
-- **opslet protocol**: wire protocol v1 (`PROTO_VER = 1`, compatible with `opslet >= 0.1.0`; optional end-to-end payload encryption requires `opslet >= 0.4.0`)
+- **opslet protocol**: wire protocol v1 (`PROTO_VER = 1`, compatible with `opslet >= 0.1.0`; optional end-to-end payload encryption requires `opslet >= 0.4.0`; `reload`, `confirmReload`, and `restart` require `opslet >= 0.5.0`)
 - **Node.js**: `>= 20.0.0` (ESM-only; CommonJS `require` is not supported)
 - **Required dependency**: `ws` (`^8.18.0`)
 - **Optional dependency**: `mqtt` (`>= 5.0.0`, optional `peerDependencies`, required only when using `MqttBridge`)

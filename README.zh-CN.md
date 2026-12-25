@@ -20,7 +20,7 @@
 
 ## 环境要求
 
-- **opslet 协议**：线协议 v1（`PROTO_VER = 1`，基础明文能力兼容 `opslet >= 0.1.0`，可选端到端载荷加密需要 `opslet >= 0.4.0`）
+- **opslet 协议**：线协议 v1（`PROTO_VER = 1`，基础明文能力兼容 `opslet >= 0.1.0`，可选端到端载荷加密需要 `opslet >= 0.4.0`，`reload`、`confirmReload` 与 `restart` 需要 `opslet >= 0.5.0`）
 - **Node.js**：`>= 20.0.0`（纯 ESM，不支持 CommonJS `require`）
 - **必选依赖**：`ws`（`^8.18.0`）
 - **可选依赖**：`mqtt`（`>= 5.0.0`，可选 `peerDependencies`，仅使用 `MqttBridge` 时需要）

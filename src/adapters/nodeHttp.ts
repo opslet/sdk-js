@@ -301,7 +301,6 @@ export interface AttachOptions {
 
 export interface AttachedConsoleServer {
   readonly prefix: string;
-  readonly wss: WebSocketServer;
   detach(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }
@@ -1448,7 +1447,6 @@ export function attachToServer(
 
   return {
     prefix,
-    wss,
     detach,
     async [Symbol.asyncDispose](): Promise<void> {
       await detach();

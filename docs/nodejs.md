@@ -8,7 +8,7 @@ English | [简体中文](nodejs.zh-CN.md)
 
 ## 1. Requirements & Installation
 
-- **Node.js version**: `>= 20.0.0`
+- **Node.js version**: `>= 20.4.0`
 - **Module format**: ESM-only (`"type": "module"`, no CJS entry point)
 - **Required dependency**: `ws` (`^8.18.0`); HTTP transport uses Node.js built-in `node:http` / `node:https` (zero extra HTTP dependencies, native custom TLS/mTLS support)
 - **Optional dependency**: `mqtt` (`>= 5.0.0`, listed as optional in `peerDependencies`, required only when using `MqttBridge`)

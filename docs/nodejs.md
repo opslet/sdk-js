@@ -26,11 +26,10 @@ Local build and tests:
 ```bash
 npm install
 npm run build   # Compile TypeScript to dist/
-npm test        # Runs unit/security tests by default; skips C agent E2E tests when OPSLET_BIN is unset
-
-# Run full E2E tests (pointing to the opslet binary; optionally set OPSLET_E2E_REQUIRE=1 to enforce execution)
-OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 npm test
+npm test        # Run unit and resilience tests (zero external dependencies)
 ```
+
+End-to-end interoperability tests against real `opslet`, Nginx, and Mosquitto containers live in the `docker-integration` repository (`tests/test_sdk_js_interop.py`).
 
 ---
 

@@ -124,12 +124,11 @@ OPSLET_TOKEN=secret node examples/console-hub.mjs
 ## Running Tests
 
 ```bash
-# Run unit and security tests (C agent E2E tests are skipped automatically if OPSLET_BIN is unset)
+# Run unit and resilience tests (zero external infrastructure required)
 npm test
-
-# Run full E2E tests (pointing to the opslet binary)
-OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 npm test
 ```
+
+End-to-end interoperability tests against real `opslet`, Nginx, and Mosquitto containers live in the [`docker-integration`](https://github.com/opslet/docker-integration) repository (`tests/test_sdk_js_interop.py`).
 
 ## Directory Structure
 
@@ -146,7 +145,7 @@ OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 npm test
 │   ├── protocol.ts / sec.ts  # Wire-protocol codecs and security layer
 │   └── mux.ts / xfer.ts / tls.ts / logger.ts
 ├── examples/                 # Minimal runnable example scripts
-├── test/                     # Protocol, security, and E2E tests
+├── test/                     # Protocol, security, and resilience unit tests
 ├── docs/                     # Detailed documentation
 ├── package.json
 ├── LICENSE

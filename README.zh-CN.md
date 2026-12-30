@@ -124,12 +124,11 @@ OPSLET_TOKEN=secret node examples/console-hub.mjs
 ## 运行测试
 
 ```bash
-# 运行单元与安全测试（未设置 OPSLET_BIN 时自动跳过 C 端 E2E 测试）
+# 运行单元与弹性测试（零外部基础设施依赖）
 npm test
-
-# 运行完整 E2E 测试（指向 opslet 二进制文件）
-OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 npm test
 ```
+
+对接真实 `opslet`、Nginx 与 Mosquitto 容器的端到端互通测试位于 [`docker-integration`](https://github.com/opslet/docker-integration) 仓库（`tests/test_sdk_js_interop.py`）。
 
 ## 目录结构
 
@@ -146,7 +145,7 @@ OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 npm test
 │   ├── protocol.ts / sec.ts  # 线协议编解码与安全层
 │   └── mux.ts / xfer.ts / tls.ts / logger.ts
 ├── examples/                 # 最小可运行示例脚本
-├── test/                     # 协议、安全与 E2E 测试
+├── test/                     # 协议、安全与弹性单元测试
 ├── docs/                     # 详细使用文档
 ├── package.json
 ├── LICENSE

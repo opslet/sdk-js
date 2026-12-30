@@ -227,6 +227,7 @@ server.listen(8443);
 - **路由拦截**：仅拦截 `{prefix}/poll`、`{prefix}/reply`、`{prefix}/frames`、`{prefix}/file/{xfer_id}`（HTTP）以及 `{prefix}/ws`（WebSocket `upgrade`），其余路径透传给原服务器监听器。
 - **WS 鉴权与关闭码**：升级后 5s 内未完成二进制 `AUTH_INIT`/`AUTH_RESP` 握手并收到首条合法验签数据记录（或握手阶段收到非二进制帧/非法记录/验签失败）以 `4401` 关闭；会话建立后收到非二进制帧仍以 `4401` 关闭，非法或验签/重放失败的安全记录及无效重协商 `AUTH_INIT` 会静默丢弃；节点身份冲突（`ErrorCode.FORBIDDEN`）以 `4403` 关闭，其他协议错误以 `1002` 关闭。
 - **`attached.detach()`**：移除挂载的监听器、恢复原有 `request`/`upgrade` 监听器并关闭内部 `WebSocketServer`（同时实现 `[Symbol.asyncDispose]()`）。
+- **宿主监听器生命周期**：挂载期间，宿主已有的 `request`/`upgrade` 监听器由适配器内部分发器托管，期间直接调用 `httpServer.off("request", fn)`（或 `off("upgrade", fn)`）不会移除已被接管的监听器；调用 `attached.detach()` 后原有监听器会自动还原。
 
 ---
 

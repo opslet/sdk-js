@@ -74,6 +74,8 @@ export {
   type PutFileOptions,
 };
 
+const FILE_ABORT_TIMEOUT_MS = 2000;
+
 export interface ReloadOptions {
   force?: boolean;
   confirmTimeoutSec?: number;
@@ -781,7 +783,22 @@ export class DirectClient {
     }
     const env = makeEventEnvelope("file.abort", payload);
     try {
-      await this.wsSendText(serializeEnvelope(env));
+      const sendPromise = Promise.resolve().then(() => this.wsSendText(serializeEnvelope(env)));
+      sendPromise.catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          sendPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, FILE_ABORT_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
     } catch {
       // best-effort abort notification
     }

@@ -227,6 +227,7 @@ server.listen(8443);
 - **Route interception**: Intercepts only `{prefix}/poll`, `{prefix}/reply`, `{prefix}/frames`, `{prefix}/file/{xfer_id}` (HTTP), and `{prefix}/ws` (WebSocket `upgrade`); all other paths pass through to the original server listeners.
 - **WS auth & close codes**: If the binary `AUTH_INIT`/`AUTH_RESP` handshake and first valid signed data record do not complete within 5s after upgrade (or a non-binary frame / invalid record / verification failure occurs during handshake), the socket closes with `4401`. After session establishment, non-binary frames still close with `4401`, while invalid/unverified/replayed secure records and invalid renegotiation `AUTH_INIT` packets are silently dropped. Node identity conflicts (`ErrorCode.FORBIDDEN`) close with `4403`; other protocol errors close with `1002`.
 - **`attached.detach()`**: Removes attached listeners, restores original `request`/`upgrade` listeners, and closes the internal `WebSocketServer` (also implements `[Symbol.asyncDispose]()`).
+- **Host listener lifecycle**: While attached, existing host `request`/`upgrade` listeners are managed by the adapter's internal dispatcher. Calling `httpServer.off("request", fn)` (or `off("upgrade", fn)`) directly during attachment will not remove already-captured listeners; calling `attached.detach()` automatically restores the original listeners.
 
 ---
 

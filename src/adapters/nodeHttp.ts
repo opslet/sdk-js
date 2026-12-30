@@ -389,10 +389,16 @@ function sendErr(
   res.end(wireBody);
 }
 
+function httpStatusForErrorCode(code: number): number {
+  if (code === ErrorCode.FORBIDDEN) return 403;
+  if (code === ErrorCode.BUSY) return 503;
+  if (code === ErrorCode.INTERNAL_ERROR) return 500;
+  return 400;
+}
+
 async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
   const clHdr = getSingleHeader(req, "content-length");
   if (clHdr && /^\d+$/.test(clHdr.trim()) && Number(clHdr.trim()) > maxBytes) {
-    req.resume();
     throw new PayloadTooLargeError();
   }
   const chunks: Buffer[] = [];
@@ -401,7 +407,6 @@ async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<Bu
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      req.resume();
       throw new PayloadTooLargeError();
     }
     chunks.push(buf);
@@ -455,6 +460,26 @@ function rawDataToBuffer(data: RawData): Buffer {
   return Buffer.from(data);
 }
 
+function isResponseClosed(res: http.ServerResponse): boolean {
+  return (
+    res.destroyed ||
+    res.closed ||
+    res.writableEnded ||
+    res.writableAborted ||
+    Boolean(res.socket?.destroyed)
+  );
+}
+
+/**
+ * Attach a {@link ConsoleHub} to an existing Node.js `http.Server` without
+ * replacing host routes or WebSocket upgrade handlers.
+ *
+ * Note: While attached, existing host `request` and `upgrade` listeners are
+ * managed by the adapter's internal dispatcher. Calling
+ * `httpServer.off("request", fn)` or `httpServer.off("upgrade", fn)` directly
+ * while attached will not remove listeners that were already captured; calling
+ * `detach()` automatically restores the original host listeners.
+ */
 export function attachToServer(
   httpServer: http.Server,
   hub: ConsoleHub,
@@ -658,7 +683,15 @@ export function attachToServer(
         if (pollAbort.signal.aborted) {
           return;
         }
-        const parsed = raw.length > 0 ? JSON.parse(raw.toString("utf8")) : {};
+        let parsed: unknown;
+        try {
+          parsed = raw.length > 0 ? JSON.parse(raw.toString("utf8")) : {};
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            throw new ProtocolError("invalid JSON");
+          }
+          throw err;
+        }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw new ProtocolError("poll body must be a JSON object");
         }
@@ -675,10 +708,21 @@ export function attachToServer(
           return;
         }
         if (err instanceof OpsletError) {
-          const st = err.code === ErrorCode.FORBIDDEN ? 403 : 400;
-          sendErr(res, st, err.code, err.msg, "agent.poll", false, reqCtx);
+          sendErr(
+            res,
+            httpStatusForErrorCode(err.code),
+            err.code,
+            err.msg,
+            "agent.poll",
+            false,
+            reqCtx,
+          );
         } else {
-          sendErr(res, 400, ErrorCode.BAD_REQUEST, (err as Error).message, "agent.poll", false, reqCtx);
+          logWarn(hub.logger, "reverse HTTP /poll handler failed", {
+            nodeId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          sendErr(res, 500, ErrorCode.INTERNAL_ERROR, "internal error", "agent.poll", false, reqCtx);
         }
       } finally {
         res.off("close", onConnClose);
@@ -689,7 +733,15 @@ export function attachToServer(
     if (method === "POST" && subpath === "/reply") {
       try {
         const raw = preReadBody!;
-        const parsed = raw.length > 0 ? JSON.parse(raw.toString("utf8")) : {};
+        let parsed: unknown;
+        try {
+          parsed = raw.length > 0 ? JSON.parse(raw.toString("utf8")) : {};
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            throw new ProtocolError("invalid JSON");
+          }
+          throw err;
+        }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw new ProtocolError("reply body must be a JSON object");
         }
@@ -698,10 +750,21 @@ export function attachToServer(
         sendJson(res, 200, out, reqCtx);
       } catch (err) {
         if (err instanceof OpsletError) {
-          const st = err.code === ErrorCode.FORBIDDEN ? 403 : 400;
-          sendErr(res, st, err.code, err.msg, "agent.reply", false, reqCtx);
+          sendErr(
+            res,
+            httpStatusForErrorCode(err.code),
+            err.code,
+            err.msg,
+            "agent.reply",
+            false,
+            reqCtx,
+          );
         } else {
-          sendErr(res, 400, ErrorCode.BAD_REQUEST, (err as Error).message, "agent.reply", false, reqCtx);
+          logWarn(hub.logger, "reverse HTTP /reply handler failed", {
+            nodeId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          sendErr(res, 500, ErrorCode.INTERNAL_ERROR, "internal error", "agent.reply", false, reqCtx);
         }
       }
       return;
@@ -713,10 +776,21 @@ export function attachToServer(
         sendJson(res, 200, { ok: true }, reqCtx);
       } catch (err) {
         if (err instanceof OpsletError) {
-          const st = err.code === ErrorCode.FORBIDDEN ? 403 : 400;
-          sendErr(res, st, err.code, err.msg, "agent.frames", false, reqCtx);
+          sendErr(
+            res,
+            httpStatusForErrorCode(err.code),
+            err.code,
+            err.msg,
+            "agent.frames",
+            false,
+            reqCtx,
+          );
         } else {
-          sendErr(res, 400, ErrorCode.BAD_REQUEST, (err as Error).message, "agent.frames", false, reqCtx);
+          logWarn(hub.logger, "reverse HTTP /frames handler failed", {
+            nodeId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          sendErr(res, 500, ErrorCode.INTERNAL_ERROR, "internal error", "agent.frames", false, reqCtx);
         }
       }
       return;
@@ -837,6 +911,7 @@ export function attachToServer(
           const hashCipher =
             reqCtx.encrypt && respKey && respIv ? new ChaCha20Stream(respKey, respIv) : undefined;
           const hashedBytes = await staged.streamRange(start, end, async (c) => {
+            staged.onActivity?.();
             h.update(hashCipher ? hashCipher.process(c) : c);
             return true;
           });
@@ -872,17 +947,25 @@ export function attachToServer(
         } else {
           const txCipher =
             reqCtx.encrypt && respKey && respIv ? new ChaCha20Stream(respKey, respIv) : undefined;
+          let streamAborted = false;
           sentBytes = await staged.streamRange(start, end, async (chunk) => {
-            if (res.destroyed || res.writableEnded) {
+            if (isResponseClosed(res)) {
+              streamAborted = true;
               return false;
             }
             if (chunk.length === 0) {
               return true;
             }
+            staged.onActivity?.();
             const outChunk = txCipher ? txCipher.process(chunk) : chunk;
             const ok = res.write(outChunk);
             if (!ok) {
+              if (isResponseClosed(res)) {
+                streamAborted = true;
+                return false;
+              }
               const canContinue = await new Promise<boolean>((resolve) => {
+                const sock = res.socket;
                 const onDrain = () => {
                   cleanup();
                   resolve(true);
@@ -895,22 +978,28 @@ export function attachToServer(
                   res.off("drain", onDrain);
                   res.off("close", onAbort);
                   res.off("error", onAbort);
+                  sock?.off("close", onAbort);
                 };
                 res.once("drain", onDrain);
                 res.once("close", onAbort);
                 res.once("error", onAbort);
+                sock?.once("close", onAbort);
               });
-              return canContinue;
+              if (!canContinue) {
+                streamAborted = true;
+                return false;
+              }
+              staged.onActivity?.();
             }
             return true;
           });
-          if (sentBytes < length) {
+          if (streamAborted || sentBytes < length) {
             if (!res.destroyed) {
               res.destroy();
             }
             return;
           }
-          if (!res.destroyed && !res.writableEnded) {
+          if (!isResponseClosed(res)) {
             res.end();
             await hub.notifyStagedProgress(staged, start + sentBytes);
           }
@@ -1007,6 +1096,20 @@ export function attachToServer(
         ws.close(4401, "handshake timeout");
       }
     }, HANDSHAKE_TIMEOUT_MS);
+
+    const closeWs = (reason?: string, code = 1000) => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(hsTimer);
+      try {
+        if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+          const safeReason = reason ? reason.slice(0, 123) : undefined;
+          ws.close(code, safeReason);
+        }
+      } catch {
+        // ignore close errors on closing/closed socket
+      }
+    };
 
     let sendChain: Promise<void> = Promise.resolve();
     const enqueueSendBinary = (buf: Buffer): Promise<void> => {
@@ -1214,6 +1317,7 @@ export function attachToServer(
               const reg = await hub.registerWsConnection(authedNodeId, sendSecText, sendSecBinary, {
                 authNodeId: authedNodeId,
                 deferOnlineNotify: true,
+                closeWs: (reason) => closeWs(reason, 1000),
               });
               session = reg.session;
               token = reg.token;
@@ -1222,26 +1326,42 @@ export function attachToServer(
             }
 
             if (unwrapped.flags === RecType.DATA_CTRL) {
-              await hub.handleWsText(session, unwrapped.payload.toString("utf8"));
+              const accepted = await hub.handleWsText(
+                session,
+                unwrapped.payload.toString("utf8"),
+                token,
+              );
+              if (!accepted) {
+                closeWs("stale websocket connection", 1000);
+                return;
+              }
             } else if (unwrapped.flags === RecType.DATA_FRAME) {
-              await hub.handleWsBinary(session, unwrapped.payload);
+              const accepted = await hub.handleWsBinary(session, unwrapped.payload, token);
+              if (!accepted) {
+                closeWs("stale websocket connection", 1000);
+                return;
+              }
             }
             if (newlyRegistered && !closed) {
-              await hub.ensureWsOnlineNotified(session);
+              const accepted = await hub.ensureWsOnlineNotified(session, token);
+              if (!accepted) {
+                closeWs("stale websocket connection", 1000);
+                return;
+              }
             }
           } catch (err) {
-            closed = true;
-            clearTimeout(hsTimer);
             if (err instanceof OpsletError && err.code === ErrorCode.FORBIDDEN) {
-              ws.close(4403, "forbidden");
+              closeWs("forbidden", 4403);
             } else if (err instanceof OpsletError && err.code === ErrorCode.UNAUTHORIZED) {
-              ws.close(4401, "unauthorized");
+              closeWs("unauthorized", 4401);
             } else if (err instanceof OpsletError && err.code === ErrorCode.BUSY) {
-              ws.close(1013, "try again later");
+              closeWs("try again later", 1013);
+            } else if (err instanceof OpsletError && err.code === ErrorCode.INTERNAL_ERROR) {
+              closeWs("internal error", 1011);
             } else if (!session) {
-              ws.close(4401, "unauthorized");
+              closeWs("unauthorized", 4401);
             } else {
-              ws.close(1002, "protocol error");
+              closeWs("protocol error", 1002);
             }
           }
         })

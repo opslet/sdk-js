@@ -63,14 +63,29 @@ export type EncryptProvider = (nodeId: string) => boolean | Promise<boolean>;
 export type NodeEventCallback = (node: NodeHandle) => void | Promise<void>;
 
 const MAX_PENDING_HTTP_MSGS = 256;
-const FORBIDDEN_META_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_METADATA_KEYS = 64;
+const FILE_ABORT_TIMEOUT_MS = 2000;
+const FORBIDDEN_META_KEYS = new Set(["__proto__", "constructor", "prototype", "node_id"]);
 
-function mergeMetadata(target: Record<string, unknown>, source: Record<string, unknown>): void {
+function mergeMetadata(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+  canonicalNodeId: string,
+): void {
+  target.node_id = canonicalNodeId;
+  let keyCount = Object.keys(target).length;
   for (const [key, val] of Object.entries(source)) {
-    if (!FORBIDDEN_META_KEYS.has(key)) {
+    if (FORBIDDEN_META_KEYS.has(key)) {
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(target, key)) {
       target[key] = val;
+    } else if (keyCount < MAX_METADATA_KEYS) {
+      target[key] = val;
+      keyCount += 1;
     }
   }
+  target.node_id = canonicalNodeId;
 }
 
 export interface ConsoleHubOptions {
@@ -252,6 +267,7 @@ export class NodeSession {
   public sendFrameFn?: (frame: FrameInput) => Promise<void>;
   public wsToken?: symbol;
   public wsAuthNodeId?: string;
+  public closeWsFn?: (reason?: string) => void | Promise<void>;
 
   public readonly mux: StreamMux;
   public readonly stagedByXfer = new Map<string, StagedFile>();
@@ -268,8 +284,12 @@ export class NodeSession {
       failExtraConsumer: (sid, err) => {
         const staged = this.stagedByStream.get(sid);
         if (!staged) return false;
-        this.stagedByStream.delete(sid);
-        this.stagedByXfer.delete(staged.xferId);
+        if (this.stagedByStream.get(sid) === staged) {
+          this.stagedByStream.delete(sid);
+        }
+        if (this.stagedByXfer.get(staged.xferId) === staged) {
+          this.stagedByXfer.delete(staged.xferId);
+        }
         staged.doneReject?.(err);
         void staged.cleanup();
         return true;
@@ -629,8 +649,20 @@ export class NodeHandle {
         }
         doneReject(err);
       };
+      const minActivityRefreshMs = Math.min(1000, Math.floor(idleTimeoutMs / 4));
+      let lastIdleResetAt = 0;
       const resetIdle = () => {
         if (doneSettled) return;
+        const now = performance.now();
+        if (
+          idleTimer &&
+          minActivityRefreshMs > 0 &&
+          now >= lastIdleResetAt &&
+          now - lastIdleResetAt < minActivityRefreshMs
+        ) {
+          return;
+        }
+        lastIdleResetAt = now;
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
           settleReject(new OpsletError(ErrorCode.TIMEOUT, "reverse HTTP putFile idle timeout"));
@@ -640,8 +672,43 @@ export class NodeHandle {
       await this.rpc("file.put.init", initReq, {
         timeoutMs: opts.timeoutMs,
         onReply: (data) => {
-          const xferId = String(data.xfer_id);
-          const sid = Number(data.stream_id);
+          const rawXferId = data.xfer_id;
+          if (typeof rawXferId !== "string" || rawXferId.length === 0 || rawXferId.includes("/")) {
+            throw new OpsletError(
+              ErrorCode.BAD_REQUEST,
+              "invalid xfer_id in file.put.init reply",
+              "file.put.init",
+            );
+          }
+          const rawSid = data.stream_id;
+          if (
+            typeof rawSid !== "number" ||
+            !Number.isSafeInteger(rawSid) ||
+            rawSid <= 0 ||
+            rawSid > 0xffffffff
+          ) {
+            throw new OpsletError(
+              ErrorCode.BAD_REQUEST,
+              "invalid stream_id in file.put.init reply",
+              "file.put.init",
+            );
+          }
+          if (s.stagedByXfer.has(rawXferId)) {
+            throw new OpsletError(
+              ErrorCode.CONFLICT,
+              `duplicate staged xfer_id: ${rawXferId}`,
+              "file.put.init",
+            );
+          }
+          if (s.stagedByStream.has(rawSid) || s.mux.hasStreamConsumer(rawSid)) {
+            throw new OpsletError(
+              ErrorCode.CONFLICT,
+              `duplicate stream_id: ${rawSid}`,
+              "file.put.init",
+            );
+          }
+          const xferId = rawXferId;
+          const sid = rawSid;
           if (typeof data.resume_id === "string" && data.resume_id.length > 0) {
             respResumeId = data.resume_id;
           }
@@ -689,7 +756,9 @@ export class NodeHandle {
       }
       if (staged) {
         staged.onActivity = undefined;
-        s.stagedByXfer.delete(staged.xferId);
+        if (s.stagedByXfer.get(staged.xferId) === staged) {
+          s.stagedByXfer.delete(staged.xferId);
+        }
         if (s.stagedByStream.get(staged.streamId) === staged) {
           s.stagedByStream.delete(staged.streamId);
           s.mux.closeStream(staged.streamId);
@@ -854,7 +923,9 @@ export class ConsoleHub {
   }> = [];
   private readonly onlineCallbacks: NodeEventCallback[] = [];
   private readonly offlineCallbacks: NodeEventCallback[] = [];
+  private readonly pendingCallbackTasks = new Set<Promise<void>>();
   private httpReaperTimer?: ReturnType<typeof setInterval>;
+  private closed = false;
 
   constructor(options: ConsoleHubOptions) {
     if (!options.secretProvider && !options.token) {
@@ -900,6 +971,9 @@ export class ConsoleHub {
   }
 
   async resolveSecret(nodeId: string): Promise<string | null> {
+    if (!nodeId) {
+      return null;
+    }
     if (this.secretProviderFn) {
       const sk = await this.secretProviderFn(nodeId);
       return typeof sk === "string" && sk.length > 0 ? sk : null;
@@ -981,26 +1055,64 @@ export class ConsoleHub {
     return new NodeHandle(this, s);
   }
 
+  private invokeCloseWs(
+    closeFn?: (reason?: string) => void | Promise<void>,
+    reason?: string,
+  ): void {
+    if (!closeFn) return;
+    try {
+      const ret = closeFn(reason);
+      if (ret && typeof (ret as PromiseLike<void>).then === "function") {
+        void Promise.resolve(ret).catch((err) => {
+          logWarn(this.logger, "closeWs callback threw", {
+            reason,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    } catch (err) {
+      logWarn(this.logger, "closeWs callback threw", {
+        reason,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private isActiveWsToken(session: NodeSession, token?: symbol): boolean {
+    if (this.closed) return false;
+    if (session.transportType !== "ws" || session.wsToken === undefined) return false;
+    if (this.sessions.get(session.nodeId) !== session) return false;
+    if (token !== undefined && session.wsToken !== token) return false;
+    return true;
+  }
+
   async removeNode(nodeId: string): Promise<boolean> {
     const s = this.sessions.get(nodeId);
     if (!s) return false;
     this.sessions.delete(nodeId);
     const wasNotified = s.onlineNotified;
+    const oldCloseWs = s.closeWsFn;
     s.online = false;
     s.onlineNotified = false;
     s.sendCtrlFn = undefined;
     s.sendFrameFn = undefined;
     s.wsToken = undefined;
+    s.closeWsFn = undefined;
     s.cancelPollWaiter();
     s.failActive("node removed from console hub");
-    if (wasNotified) {
-      await this.notifyOffline(s);
+    this.invokeCloseWs(oldCloseWs, "node removed from console hub");
+    if (wasNotified && !this.closed) {
+      this.notifyOffline(s);
     }
     return true;
   }
 
   private ensureHttpReaper(): void {
-    if ((this.httpOfflineTimeoutMs <= 0 && this.offlineSessionTtlMs <= 0) || this.httpReaperTimer) {
+    if (
+      this.closed ||
+      (this.httpOfflineTimeoutMs <= 0 && this.offlineSessionTtlMs <= 0) ||
+      this.httpReaperTimer
+    ) {
       return;
     }
     const baseMs =
@@ -1030,6 +1142,10 @@ export class ConsoleHub {
   }
 
   async checkHttpTimeouts(): Promise<string[]> {
+    if (this.closed) {
+      this.stopHttpReaper();
+      return [];
+    }
     const now = Date.now();
     this.pruneOfflineSessions(now);
     const expired: NodeSession[] = [];
@@ -1056,7 +1172,7 @@ export class ConsoleHub {
       s.failActive("reverse HTTP node heartbeat timeout");
       offlineIds.push(s.nodeId);
       if (wasNotified) {
-        await this.notifyOffline(s);
+        this.notifyOffline(s);
       }
     }
     let needsReaper = false;
@@ -1076,6 +1192,9 @@ export class ConsoleHub {
   }
 
   async waitForNode(nodeId?: string, timeoutMs = 10000): Promise<NodeHandle> {
+    if (this.closed) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "console hub closed");
+    }
     if (nodeId) {
       const s = this.sessions.get(nodeId);
       if (s && s.online) {
@@ -1118,6 +1237,9 @@ export class ConsoleHub {
     nodeId: string,
     transportType: TransportType,
   ): { session: NodeSession; becameOnline: boolean } {
+    if (this.closed) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "console hub closed");
+    }
     this.pruneOfflineSessions();
     let s = this.sessions.get(nodeId);
     let becameOnline = false;
@@ -1149,8 +1271,11 @@ export class ConsoleHub {
     } else {
       const prevTransport = s.transportType;
       becameOnline = !s.online;
+      let oldCloseWs: ((reason?: string) => void | Promise<void>) | undefined;
       if (prevTransport !== transportType) {
+        oldCloseWs = s.closeWsFn;
         s.wsToken = undefined;
+        s.closeWsFn = undefined;
         s.sendCtrlFn = undefined;
         s.sendFrameFn = undefined;
         s.cancelPollWaiter();
@@ -1158,11 +1283,50 @@ export class ConsoleHub {
       }
       s.transportType = transportType;
       s.touch();
+      this.invokeCloseWs(oldCloseWs, `agent switched transport to ${transportType}`);
     }
     return { session: s, becameOnline };
   }
 
-  private async notifyOnline(s: NodeSession): Promise<void> {
+  private dispatchEventCallbacks(
+    eventName: "onNodeOnline" | "onNodeOffline",
+    callbacks: readonly NodeEventCallback[],
+    nodeId: string,
+    handle: NodeHandle,
+  ): void {
+    if (this.closed) return;
+    for (const cb of [...callbacks]) {
+      if (this.closed) break;
+      try {
+        const ret = cb(handle);
+        if (ret && typeof (ret as PromiseLike<void>).then === "function") {
+          let task!: Promise<void>;
+          task = Promise.resolve(ret).then(
+            () => {
+              this.pendingCallbackTasks.delete(task);
+            },
+            (err) => {
+              this.pendingCallbackTasks.delete(task);
+              logWarn(this.logger, `${eventName} callback threw`, {
+                nodeId,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            },
+          );
+          if (!this.closed) {
+            this.pendingCallbackTasks.add(task);
+          }
+        }
+      } catch (err) {
+        logWarn(this.logger, `${eventName} callback threw`, {
+          nodeId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  private notifyOnline(s: NodeSession): void {
     const handle = new NodeHandle(this, s);
     const remaining: typeof this.nodeWaiters = [];
     for (const w of this.nodeWaiters) {
@@ -1174,30 +1338,12 @@ export class ConsoleHub {
     }
     this.nodeWaiters = remaining;
 
-    for (const cb of [...this.onlineCallbacks]) {
-      try {
-        await cb(handle);
-      } catch (err) {
-        logWarn(this.logger, "onNodeOnline callback threw", {
-          nodeId: s.nodeId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+    this.dispatchEventCallbacks("onNodeOnline", this.onlineCallbacks, s.nodeId, handle);
   }
 
-  private async notifyOffline(s: NodeSession): Promise<void> {
+  private notifyOffline(s: NodeSession): void {
     const handle = new NodeHandle(this, s);
-    for (const cb of [...this.offlineCallbacks]) {
-      try {
-        await cb(handle);
-      } catch (err) {
-        logWarn(this.logger, "onNodeOffline callback threw", {
-          nodeId: s.nodeId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+    this.dispatchEventCallbacks("onNodeOffline", this.offlineCallbacks, s.nodeId, handle);
   }
 
   // ------------------------------------------------------------------
@@ -1210,7 +1356,7 @@ export class ConsoleHub {
     signal?: AbortSignal,
   ): Promise<{ interval_ms: number; messages: Envelope[] }> {
     const nodeMeta =
-      payload.node && typeof payload.node === "object"
+      payload.node && typeof payload.node === "object" && !Array.isArray(payload.node)
         ? (payload.node as Record<string, unknown>)
         : undefined;
     const bodyNodeId =
@@ -1227,7 +1373,7 @@ export class ConsoleHub {
 
     const { session: s } = this.getOrCreateSession(nodeId, "http");
     if (nodeMeta) {
-      mergeMetadata(s.metadata, nodeMeta);
+      mergeMetadata(s.metadata, nodeMeta, s.nodeId);
     }
     s.activeTasks = typeof payload.active_tasks === "number" ? payload.active_tasks : 0;
     s.activeXfers = typeof payload.active_xfers === "number" ? payload.active_xfers : 0;
@@ -1240,7 +1386,7 @@ export class ConsoleHub {
 
     if (!s.onlineNotified) {
       s.onlineNotified = true;
-      await this.notifyOnline(s);
+      this.notifyOnline(s);
     }
 
     if (mySeq !== s.pollSeq || signal?.aborted || !s.online) {
@@ -1324,7 +1470,7 @@ export class ConsoleHub {
 
     const { session: s, shouldNotify } = this.touchHttpActivity(nodeId);
     if (shouldNotify) {
-      await this.notifyOnline(s);
+      this.notifyOnline(s);
     }
 
     for (const env of envs) {
@@ -1345,7 +1491,7 @@ export class ConsoleHub {
 
     const { session: s, shouldNotify } = this.touchHttpActivity(nodeId);
     if (shouldNotify) {
-      await this.notifyOnline(s);
+      this.notifyOnline(s);
     }
 
     for (const frame of frames) {
@@ -1405,35 +1551,55 @@ export class ConsoleHub {
     authMeta?: {
       authNodeId?: string;
       deferOnlineNotify?: boolean;
+      closeWs?: (reason?: string) => void | Promise<void>;
     },
   ): Promise<{ session: NodeSession; token: symbol }> {
+    if (this.closed) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "console hub closed");
+    }
     const token = Symbol("ws");
     const existing = this.sessions.get(nodeId);
+    const oldCloseWs = existing?.closeWsFn;
     if (existing && (existing.wsToken !== undefined || existing.online)) {
+      existing.wsToken = undefined;
+      existing.closeWsFn = undefined;
+      existing.sendCtrlFn = undefined;
+      existing.sendFrameFn = undefined;
       existing.cancelPollWaiter();
       existing.failActive("websocket agent reconnected");
+    } else if (existing) {
+      existing.closeWsFn = undefined;
     }
     const { session: s } = this.getOrCreateSession(nodeId, "ws");
     s.wsToken = token;
     s.wsAuthNodeId = authMeta?.authNodeId || undefined;
     s.sendCtrlFn = sendText;
     s.sendFrameFn = (f) => sendBinary(encodeFrame(f));
+    s.closeWsFn = authMeta?.closeWs;
     s.touch();
-    if (!authMeta?.deferOnlineNotify && nodeId && !s.onlineNotified) {
+    this.invokeCloseWs(oldCloseWs, "websocket agent reconnected");
+    if (!authMeta?.deferOnlineNotify && nodeId && !s.onlineNotified && this.isActiveWsToken(s, token)) {
       s.onlineNotified = true;
-      await this.notifyOnline(s);
+      this.notifyOnline(s);
     }
     return { session: s, token };
   }
 
-  async ensureWsOnlineNotified(session: NodeSession): Promise<void> {
+  async ensureWsOnlineNotified(session: NodeSession, token?: symbol): Promise<boolean> {
+    if (!this.isActiveWsToken(session, token)) {
+      return false;
+    }
     if (session.online && session.nodeId && !session.onlineNotified) {
       session.onlineNotified = true;
-      await this.notifyOnline(session);
+      this.notifyOnline(session);
     }
+    return true;
   }
 
-  async handleWsText(session: NodeSession, text: string): Promise<void> {
+  async handleWsText(session: NodeSession, text: string, token?: symbol): Promise<boolean> {
+    if (!this.isActiveWsToken(session, token)) {
+      return false;
+    }
     session.touch();
     const env = parseEnvelope(text);
     if (env.type === "event" && env.op === "sys.hello") {
@@ -1443,6 +1609,7 @@ export class ConsoleHub {
           ? data.node_id.trim()
           : session.nodeId;
       let prevToNotifyOffline: NodeSession | undefined;
+      let prevCloseWs: ((reason?: string) => void | Promise<void>) | undefined;
       if (realId !== session.nodeId) {
         if (session.wsAuthNodeId && realId !== session.wsAuthNodeId) {
           throw new OpsletError(
@@ -1454,9 +1621,11 @@ export class ConsoleHub {
         const prev = this.sessions.get(realId);
         if (prev && prev !== session) {
           const prevWasNotified = prev.onlineNotified;
+          prevCloseWs = prev.closeWsFn;
           prev.online = false;
           prev.onlineNotified = false;
           prev.wsToken = undefined;
+          prev.closeWsFn = undefined;
           prev.sendCtrlFn = undefined;
           prev.sendFrameFn = undefined;
           prev.cancelPollWaiter();
@@ -1472,38 +1641,45 @@ export class ConsoleHub {
       if (!session.wsAuthNodeId && session.nodeId) {
         session.wsAuthNodeId = session.nodeId;
       }
-      mergeMetadata(session.metadata, data);
-      if (prevToNotifyOffline) {
-        await this.notifyOffline(prevToNotifyOffline);
+      mergeMetadata(session.metadata, data, session.nodeId);
+      this.invokeCloseWs(prevCloseWs, "websocket agent reconnected");
+      if (prevToNotifyOffline && !this.closed) {
+        this.notifyOffline(prevToNotifyOffline);
       }
-      if (session.online && !session.onlineNotified) {
+      if (this.isActiveWsToken(session, token) && session.online && !session.onlineNotified) {
         session.onlineNotified = true;
-        await this.notifyOnline(session);
+        this.notifyOnline(session);
       }
-      return;
+      return true;
     }
     await this.handleEnvelope(session, env);
+    return true;
   }
 
-  async handleWsBinary(session: NodeSession, data: Uint8Array): Promise<void> {
+  async handleWsBinary(session: NodeSession, data: Uint8Array, token?: symbol): Promise<boolean> {
+    if (!this.isActiveWsToken(session, token)) {
+      return false;
+    }
     session.touch();
     const frame = decodeFrameOne(data);
     await this.dispatchFrame(session, frame);
+    return true;
   }
 
   async unregisterWsConnection(session: NodeSession, token: symbol): Promise<void> {
-    if (session.wsToken !== token) return;
+    if (this.closed || session.wsToken !== token) return;
     const wasNotified = session.onlineNotified;
     session.markOffline();
     session.sendCtrlFn = undefined;
     session.sendFrameFn = undefined;
     session.wsToken = undefined;
+    session.closeWsFn = undefined;
     session.failActive("websocket agent disconnected");
     if (this.offlineSessionTtlMs > 0) {
       this.ensureHttpReaper();
     }
     if (wasNotified) {
-      await this.notifyOffline(session);
+      this.notifyOffline(session);
     }
   }
 
@@ -1521,12 +1697,12 @@ export class ConsoleHub {
     s.sendCtrlFn = sendCtrl;
     s.sendFrameFn = sendFrame;
     if (metadata) {
-      mergeMetadata(s.metadata, metadata);
+      mergeMetadata(s.metadata, metadata, s.nodeId);
     }
     s.touch();
     if (!s.onlineNotified) {
       s.onlineNotified = true;
-      await this.notifyOnline(s);
+      this.notifyOnline(s);
     }
     return new NodeHandle(this, s);
   }
@@ -1542,10 +1718,10 @@ export class ConsoleHub {
       if (bodyNodeId && bodyNodeId !== nodeId) {
         return;
       }
-      mergeMetadata(s.metadata, data);
+      mergeMetadata(s.metadata, data, s.nodeId);
       if (!s.onlineNotified) {
         s.onlineNotified = true;
-        await this.notifyOnline(s);
+        this.notifyOnline(s);
       }
       return;
     }
@@ -1561,6 +1737,7 @@ export class ConsoleHub {
   }
 
   async setMqttNodeOffline(nodeId: string): Promise<void> {
+    if (this.closed) return;
     const s = this.sessions.get(nodeId);
     if (!s || s.transportType !== "mqtt") return;
     const wasOnline = s.online;
@@ -1572,7 +1749,7 @@ export class ConsoleHub {
       this.ensureHttpReaper();
     }
     if (wasOnline) {
-      await this.notifyOffline(s);
+      this.notifyOffline(s);
     }
   }
 
@@ -1633,7 +1810,23 @@ export class ConsoleHub {
       if (s.transportType === "http") {
         s.enqueueHttpMsg(env);
       } else if (s.sendCtrlFn) {
-        await s.sendCtrlFn(serializeEnvelope(env));
+        const sendCtrl = s.sendCtrlFn;
+        const sendPromise = Promise.resolve().then(() => sendCtrl(serializeEnvelope(env)));
+        sendPromise.catch(() => {});
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            sendPromise,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, FILE_ABORT_TIMEOUT_MS);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        }
       }
     } catch {
       // best-effort abort notification
@@ -1652,6 +1845,15 @@ export class ConsoleHub {
     }
     const env = makeReqEnvelope(op, data);
     const effTimeout = opts.timeoutMs ?? this.rpcTimeoutMs;
+    let sendCtrl: ((text: string) => Promise<void>) | undefined;
+    let wire: string | undefined;
+    if (s.transportType !== "http") {
+      sendCtrl = s.sendCtrlFn;
+      if (!sendCtrl) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, `node transport not ready: ${s.nodeId}`, op);
+      }
+      wire = serializeEnvelope(env);
+    }
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1683,14 +1885,20 @@ export class ConsoleHub {
           reject(err as Error);
         }
       } else {
-        if (!s.sendCtrlFn) {
-          clearTimeout(timer);
-          s.pendingRpcs.delete(env.id);
-          reject(new OpsletError(ErrorCode.INTERNAL_ERROR, `node transport not ready: ${s.nodeId}`, op));
-          return;
-        }
         Promise.resolve()
-          .then(() => s.sendCtrlFn!(serializeEnvelope(env)))
+          .then(() => {
+            if (!s.pendingRpcs.has(env.id)) {
+              return;
+            }
+            if (s.sendCtrlFn !== sendCtrl) {
+              throw new OpsletError(
+                ErrorCode.INTERNAL_ERROR,
+                `node transport changed before send: ${s.nodeId}`,
+                op,
+              );
+            }
+            return sendCtrl!(wire!);
+          })
           .catch((err) => {
             clearTimeout(timer);
             s.pendingRpcs.delete(env.id);
@@ -1719,17 +1927,27 @@ export class ConsoleHub {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     this.stopHttpReaper();
-    for (const s of this.sessions.values()) {
+    const sessions = Array.from(this.sessions.values());
+    this.sessions.clear();
+    for (const s of sessions) {
+      const oldCloseWs = s.closeWsFn;
+      s.markOffline();
+      s.wsToken = undefined;
+      s.sendCtrlFn = undefined;
+      s.sendFrameFn = undefined;
+      s.closeWsFn = undefined;
       s.cancelPollWaiter();
       s.failActive("console hub closed");
+      this.invokeCloseWs(oldCloseWs, "console hub closed");
     }
-    this.sessions.clear();
     const err = new OpsletError(ErrorCode.INTERNAL_ERROR, "console hub closed");
     for (const w of this.nodeWaiters) {
       w.reject(err);
     }
     this.nodeWaiters = [];
+    this.pendingCallbackTasks.clear();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

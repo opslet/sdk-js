@@ -191,14 +191,7 @@ export class DirectClient {
   private wsSec?: SecSession;
   private wsPingTimer?: ReturnType<typeof setInterval>;
   private readonly httpTasks = new Set<RemoteTask>();
-  private readonly mux = new StreamMux({
-    onFailAll: (_err, reason) => {
-      for (const task of this.httpTasks) {
-        task.onDisconnect(reason);
-      }
-      this.httpTasks.clear();
-    },
-  });
+  private readonly mux: StreamMux;
   private dispatchChain: Promise<void> = Promise.resolve();
   private wsSendChain: Promise<void> = Promise.resolve();
 
@@ -236,6 +229,15 @@ export class DirectClient {
     this.timeoutMs = options.timeoutMs ?? 30000;
     this.tlsOpts = buildNodeTlsOptions(options.tls);
     this.logger = options.logger;
+    this.mux = new StreamMux({
+      logger: this.logger,
+      onFailAll: (_err, reason) => {
+        for (const task of this.httpTasks) {
+          task.onDisconnect(reason);
+        }
+        this.httpTasks.clear();
+      },
+    });
     this.wsPingIntervalMs =
       options.wsPingIntervalMs !== undefined && Number.isFinite(options.wsPingIntervalMs)
         ? Math.max(0, Math.trunc(options.wsPingIntervalMs))

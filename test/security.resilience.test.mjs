@@ -13,18 +13,31 @@ import { test } from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 
 import {
+  AtomicFileWriter,
   ConsoleHub,
   DirectClient,
   ErrorCode,
   makeEventEnvelope,
   makeRespOkEnvelope,
   OpsletError,
+  parseEnvelope,
+  PROTO_VER,
+  RemoteTask,
   sec,
   serializeEnvelope,
+  SlidingWindowSender,
+  StreamFileReceiver,
   StreamKind,
 } from "../dist/index.js";
 import { StagedFile } from "../dist/console.js";
 import { attachToServer } from "../dist/adapters/nodeHttp.js";
+import {
+  MAX_CLOSED_STREAMS,
+  MAX_EARLY_EVENTS_PER_STREAM,
+  MAX_EARLY_FRAMES_PER_STREAM,
+  MAX_EARLY_STREAMS,
+  StreamMux,
+} from "../dist/mux.js";
 
 const TOKEN = "js-sec-test-token-777";
 
@@ -1771,4 +1784,360 @@ test("HttpNonceCache handles floor expiry, clock-rollback re-eviction, and maxFl
   assert.equal(cache.floors.has("scope-a"), false);
   assert.equal(cache.checkAndAdd("scope-b", nonceHex(265), 25_000, 3150, 30_000), false);
   assert.equal(cache.checkAndAdd("scope-b", nonceHex(266), 25_002, 3150, 30_000), true);
+});
+
+test("StreamMux.flushEarly cleans up residual queues on error and bounds registered early queues without flusher", async () => {
+  const warns = [];
+  const mux = new StreamMux({
+    logger: {
+      warn(message, meta) {
+        warns.push({ message, meta });
+      },
+    },
+  });
+  const makeStdoutFrame = (streamId, seq, text = "x", flags = 0) => ({
+    ver: PROTO_VER,
+    flags,
+    kind: StreamKind.STDOUT,
+    streamId,
+    seq,
+    payload: Buffer.from(text, "utf8"),
+  });
+
+  // 1. Throwing inside deliverFrame during flushEarly clears remaining early queues and avoids stuck state
+  for (let i = 0; i < 3; i += 1) {
+    await mux.dispatchFrame(makeStdoutFrame(80, i, `f${i}`));
+  }
+  await mux.dispatchEvent(makeEventEnvelope("exec.exit", { task_id: "t-80", stream_id: 80, exit_code: 0 }));
+
+  const delivered80 = [];
+  let failFirst = true;
+  const task80 = {
+    onFrame: async (frame) => {
+      if (failFirst) {
+        failFirst = false;
+        throw new Error("boom-in-flush");
+      }
+      delivered80.push(frame.payload.toString("utf8"));
+    },
+    onExit: () => {},
+    onDisconnect: () => {},
+  };
+  mux.registerTask(80, task80);
+  await assert.rejects(() => mux.flushEarly(80), /boom-in-flush/);
+  assert.equal(mux.earlyFrames.has(80), false);
+  assert.equal(mux.earlyEvents.has(80), false);
+
+  // Subsequent frames deliver directly instead of accumulating unboundedly in an orphan early queue
+  await mux.dispatchFrame(makeStdoutFrame(80, 10, "after-fail"));
+  assert.deepEqual(delivered80, ["after-fail"]);
+  assert.equal(mux.earlyFrames.has(80), false);
+  mux.unregisterTask(80, task80);
+
+  // 2. Registered stream with early frames but no active flusher enforces MAX_EARLY_FRAMES_PER_STREAM
+  await mux.dispatchFrame(makeStdoutFrame(81, 0, "early-0"));
+  const task81 = new RemoteTask({
+    taskId: "t-81",
+    streamId: 81,
+    expectEofFrame: true,
+    rpcFn: async () => ({}),
+  });
+  mux.registerTask(81, task81);
+  for (let i = 1; i < MAX_EARLY_FRAMES_PER_STREAM + 10; i += 1) {
+    await mux.dispatchFrame(makeStdoutFrame(81, i, `m-${i}`));
+  }
+  assert.equal(mux.earlyFrames.get(81)?.length, MAX_EARLY_FRAMES_PER_STREAM);
+  await mux.flushEarly(81);
+  await assert.rejects(
+    () => task81.wait(),
+    (err) => err instanceof OpsletError && /early frames buffer overflow/i.test(err.message),
+  );
+
+  // 3. Registered stream with early queue and no active flusher enforces MAX_EARLY_EVENTS_PER_STREAM
+  await mux.dispatchFrame(makeStdoutFrame(82, 0, "early-0"));
+  const task82 = new RemoteTask({
+    taskId: "t-82",
+    streamId: 82,
+    expectEofFrame: true,
+    rpcFn: async () => ({}),
+  });
+  mux.registerTask(82, task82);
+  for (let i = 0; i < MAX_EARLY_EVENTS_PER_STREAM + 5; i += 1) {
+    await mux.dispatchEvent(makeEventEnvelope("exec.exit", { task_id: "t-82", stream_id: 82, exit_code: 0 }));
+  }
+  assert.equal(mux.earlyEvents.get(82)?.length, MAX_EARLY_EVENTS_PER_STREAM);
+  await mux.flushEarly(82);
+  await assert.rejects(
+    () => task82.wait(),
+    (err) => err instanceof OpsletError && /early events buffer overflow/i.test(err.message),
+  );
+  assert.ok(warns.length >= 2);
+});
+
+test("StreamMux FIFO eviction preserves active registered streams and drops unknown packets when all slots are active", async () => {
+  const mux = new StreamMux();
+  const makeStdoutFrame = (streamId, seq, text = "x", flags = 0) => ({
+    ver: PROTO_VER,
+    flags,
+    kind: StreamKind.STDOUT,
+    streamId,
+    seq,
+    payload: Buffer.from(text, "utf8"),
+  });
+
+  // 1. Active stream 90 is the oldest entry in both earlyFrames and earlyEvents while paused mid-flush
+  await mux.dispatchFrame(makeStdoutFrame(90, 0, "f0"));
+  await mux.dispatchFrame(makeStdoutFrame(90, 1, "f1", FLAG_EOF));
+  await mux.dispatchEvent(makeEventEnvelope("exec.exit", { task_id: "t-90", stream_id: 90, exit_code: 0 }));
+
+  let markStarted;
+  const started = new Promise((r) => {
+    markStarted = r;
+  });
+  let releaseGate;
+  const gate = new Promise((r) => {
+    releaseGate = r;
+  });
+
+  const chunks = [];
+  const task90 = new RemoteTask({
+    taskId: "t-90",
+    streamId: 90,
+    expectEofFrame: true,
+    rpcFn: async () => ({}),
+    onStdout: async (buf) => {
+      chunks.push(buf.toString("utf8"));
+      if (chunks.length === 1) {
+        markStarted();
+        await gate;
+      }
+    },
+  });
+  mux.registerTask(90, task90);
+
+  const flushPromise = mux.flushEarly(90);
+  await started;
+
+  // Flood more than MAX_EARLY_STREAMS unknown stream IDs
+  for (let sid = 200; sid < 200 + MAX_EARLY_STREAMS + 20; sid += 1) {
+    await mux.dispatchFrame(makeStdoutFrame(sid, 0, "spam"));
+    await mux.dispatchEvent(makeEventEnvelope("exec.exit", { task_id: `u-${sid}`, stream_id: sid, exit_code: 1 }));
+  }
+
+  assert.equal(mux.earlyFrames.has(90), true);
+  assert.equal(mux.earlyEvents.has(90), true);
+  assert.equal(mux.earlyFrames.size, MAX_EARLY_STREAMS);
+  assert.equal(mux.earlyEvents.size, MAX_EARLY_STREAMS);
+
+  releaseGate();
+  await flushPromise;
+  const res90 = await task90.wait();
+  assert.equal(res90.exitCode, 0);
+  assert.deepEqual(chunks, ["f0", "f1"]);
+  mux.failAll("reset");
+
+  // 2. When all MAX_EARLY_STREAMS slots are occupied by active streams, new unknown packets are dropped
+  for (let i = 0; i < MAX_EARLY_STREAMS; i += 1) {
+    const sid = 300 + i;
+    await mux.dispatchFrame(makeStdoutFrame(sid, 0, `a-${i}`));
+    await mux.dispatchEvent(makeEventEnvelope("exec.exit", { task_id: `t-${sid}`, stream_id: sid, exit_code: 0 }));
+    mux.registerTask(
+      sid,
+      new RemoteTask({
+        taskId: `t-${sid}`,
+        streamId: sid,
+        expectEofFrame: true,
+        rpcFn: async () => ({}),
+      }),
+    );
+  }
+  await mux.dispatchFrame(makeStdoutFrame(999, 0, "drop-me"));
+  await mux.dispatchEvent(makeEventEnvelope("exec.exit", { task_id: "t-999", stream_id: 999, exit_code: 0 }));
+  assert.equal(mux.earlyFrames.has(999), false);
+  assert.equal(mux.earlyEvents.has(999), false);
+  assert.equal(mux.earlyFrames.has(300), true);
+  assert.equal(mux.earlyEvents.has(300), true);
+});
+
+test("StreamMux.failAll snapshots and clears internal state upfront and isolates callback exceptions", () => {
+  const warns = [];
+  let onFailAllCalled = false;
+  let mapsClearedBeforeFirstCallback = false;
+  let secondRpcRejected = false;
+  let secondTaskDisconnected = false;
+  let receiverDisconnected = false;
+
+  const mux = new StreamMux({
+    logger: {
+      warn(message, meta) {
+        warns.push({ message, meta });
+      },
+    },
+    onFailAll: () => {
+      onFailAllCalled = true;
+      throw new Error("onFailAll-boom");
+    },
+  });
+
+  mux.pendingRpcs.set("rpc-1", {
+    resolve: () => {},
+    reject: () => {
+      mapsClearedBeforeFirstCallback =
+        mux.pendingRpcs.size === 0 &&
+        mux.streamTasks.size === 0 &&
+        mux.streamSenders.size === 0 &&
+        mux.streamReceivers.size === 0 &&
+        mux.earlyFrames.size === 0 &&
+        mux.earlyEvents.size === 0;
+      throw new Error("rpc-1-boom");
+    },
+  });
+  mux.pendingRpcs.set("rpc-2", {
+    resolve: () => {},
+    reject: () => {
+      secondRpcRejected = true;
+    },
+  });
+
+  mux.streamTasks.set(1, {
+    onDisconnect: () => {
+      throw new Error("task-1-boom");
+    },
+  });
+  mux.streamTasks.set(2, {
+    onDisconnect: () => {
+      secondTaskDisconnected = true;
+    },
+  });
+  mux.streamSenders.set(3, {
+    onDisconnect: () => {
+      throw new Error("sender-3-boom");
+    },
+  });
+  mux.streamReceivers.set(4, {
+    onDisconnect: () => {
+      receiverDisconnected = true;
+    },
+  });
+  mux.earlyFrames.set(5, []);
+  mux.earlyEvents.set(5, []);
+
+  assert.doesNotThrow(() => mux.failAll("disconnect-test"));
+  assert.equal(mapsClearedBeforeFirstCallback, true);
+  assert.equal(secondRpcRejected, true);
+  assert.equal(secondTaskDisconnected, true);
+  assert.equal(receiverDisconnected, true);
+  assert.equal(onFailAllCalled, true);
+  assert.equal(mux.pendingRpcs.size, 0);
+  assert.equal(mux.streamTasks.size, 0);
+  assert.equal(mux.streamSenders.size, 0);
+  assert.equal(mux.streamReceivers.size, 0);
+  assert.ok(warns.length >= 4);
+});
+
+test("StreamMux tolerates multi-hop async rpc -> onReply -> flushEarly at full early buffer and drops stale waiters across failAll", async () => {
+  const warns = [];
+  const mux = new StreamMux({
+    logger: {
+      warn(message, meta) {
+        warns.push({ message, meta });
+      },
+    },
+  });
+  const makeStdoutFrame = (streamId, seq, text = "x", flags = 0) => ({
+    ver: PROTO_VER,
+    flags,
+    kind: StreamKind.STDOUT,
+    streamId,
+    seq,
+    payload: Buffer.from(text, "utf8"),
+  });
+
+  // 1. Buffer exactly MAX_EARLY_FRAMES_PER_STREAM frames before RPC reply arrives.
+  for (let i = 0; i < MAX_EARLY_FRAMES_PER_STREAM; i += 1) {
+    await mux.dispatchFrame(makeStdoutFrame(85, i, `c${i},`));
+  }
+
+  let createdTask;
+  const rawRpc = (id, onReply) =>
+    new Promise((resolve, reject) => {
+      mux.pendingRpcs.set(id, { resolve, reject, onReply });
+    });
+  // Simulate nested async rpc wrappers (ConsoleNode.rpc -> _sendRpc -> exec) adding 3-4 microtask hops
+  const innerRpc = async (id, onReply) => await rawRpc(id, onReply);
+  const middleRpc = async (id, onReply) => await innerRpc(id, onReply);
+  const outerExec = async () => {
+    await middleRpc("rpc-85", (data) => {
+      const sid = Number(data.stream_id);
+      createdTask = new RemoteTask({
+        taskId: String(data.task_id),
+        streamId: sid,
+        expectEofFrame: true,
+        rpcFn: async () => ({}),
+      });
+      mux.registerTask(sid, createdTask);
+    });
+    await mux.flushEarly(createdTask.streamId);
+    return createdTask;
+  };
+
+  const execPromise = outerExec();
+  await mux.handleEnvelope(makeRespOkEnvelope("rpc-85", "exec.run", { task_id: "t-85", stream_id: 85 }));
+  // Immediately dispatch the 65th frame before the multi-hop async chain reaches flushEarly
+  await mux.dispatchFrame(makeStdoutFrame(85, MAX_EARLY_FRAMES_PER_STREAM, "last", FLAG_EOF));
+  const task85 = await execPromise;
+  await mux.dispatchEvent(makeEventEnvelope("exec.exit", { task_id: "t-85", stream_id: 85, exit_code: 0 }));
+  const res85 = await task85.wait();
+  assert.equal(res85.exitCode, 0);
+  assert.equal(res85.stdout.endsWith("last"), true);
+  assert.equal(warns.length, 0);
+  mux.failAll("reset");
+
+  // 2. Packets suspended in drain waiters across failAll must not pollute new-generation early buffers
+  for (let i = 0; i < MAX_EARLY_FRAMES_PER_STREAM; i += 1) {
+    await mux.dispatchFrame(makeStdoutFrame(86, i, `f${i}`));
+  }
+  for (let i = 0; i < MAX_EARLY_EVENTS_PER_STREAM; i += 1) {
+    await mux.dispatchEvent(makeEventEnvelope("exec.exit", { task_id: "t-86", stream_id: 86, exit_code: i }));
+  }
+
+  let markPaused;
+  const paused = new Promise((r) => {
+    markPaused = r;
+  });
+  let releaseFlush;
+  const flushGate = new Promise((r) => {
+    releaseFlush = r;
+  });
+
+  const task86 = new RemoteTask({
+    taskId: "t-86",
+    streamId: 86,
+    expectEofFrame: true,
+    rpcFn: async () => ({}),
+    onStdout: async () => {
+      markPaused();
+      await flushGate;
+    },
+  });
+  mux.registerTask(86, task86);
+  const flush86 = mux.flushEarly(86);
+  await paused;
+
+  // Refill the single popped slot so the next frame & event suspend on waitForEarlyDrain(86)
+  await mux.dispatchFrame(makeStdoutFrame(86, 999, "refill"));
+  const staleFrameDisp = mux.dispatchFrame(makeStdoutFrame(86, 1000, "stale-frame"));
+  const staleEventDisp = mux.dispatchEvent(
+    makeEventEnvelope("exec.exit", { task_id: "t-86", stream_id: 86, exit_code: 99 }),
+  );
+  await Promise.resolve();
+
+  mux.failAll("reconnecting");
+  await staleFrameDisp;
+  await staleEventDisp;
+  releaseFlush();
+  await flush86;
+
+  assert.equal(mux.earlyFrames.has(86), false);
+  assert.equal(mux.earlyEvents.has(86), false);
 });

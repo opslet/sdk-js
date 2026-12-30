@@ -1368,7 +1368,7 @@ export async function putFileViaStream(
               sendEvent: ctx.sendEvent,
             },
           );
-          ctx.mux.streamSenders.set(sid, sender);
+          ctx.mux.registerSender(sid, sender);
         },
       });
       const snd = sender!;
@@ -1406,8 +1406,7 @@ export async function putFileViaStream(
       }
     } finally {
       if (sender) {
-        ctx.mux.streamSenders.delete(sender.streamId);
-        ctx.mux.clearEarly(sender.streamId);
+        ctx.mux.unregisterSender(sender.streamId, sender);
       }
     }
   }
@@ -1542,7 +1541,7 @@ export async function getFileViaStream(
               idleTimeoutMs: opts.idleTimeoutMs,
               autoAbortWriter: false,
             });
-            ctx.mux.streamReceivers.set(sid, receiver);
+            ctx.mux.registerReceiver(sid, receiver);
           },
         });
         const rcv = receiver!;
@@ -1576,8 +1575,7 @@ export async function getFileViaStream(
         }
       } finally {
         if (receiver) {
-          ctx.mux.streamReceivers.delete(receiver.streamId);
-          ctx.mux.clearEarly(receiver.streamId);
+          ctx.mux.unregisterReceiver(receiver.streamId, receiver);
         }
       }
     }

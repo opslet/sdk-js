@@ -257,13 +257,23 @@ export class NodeSession {
   public readonly stagedByXfer = new Map<string, StagedFile>();
   public readonly stagedByStream = new Map<number, StagedFile>();
 
-  constructor(nodeId: string, transportType: TransportType) {
+  constructor(nodeId: string, transportType: TransportType, logger?: OpsletLogger) {
     this.nodeId = nodeId;
     this.transportType = transportType;
     this.metadata = { node_id: nodeId };
     this.mux = new StreamMux({
+      logger,
       hasExtraConsumer: (sid) => this.stagedByStream.has(sid),
       deliverExtraEvent: (env) => this.deliverStagedEvent(env),
+      failExtraConsumer: (sid, err) => {
+        const staged = this.stagedByStream.get(sid);
+        if (!staged) return false;
+        this.stagedByStream.delete(sid);
+        this.stagedByXfer.delete(staged.xferId);
+        staged.doneReject?.(err);
+        void staged.cleanup();
+        return true;
+      },
       onFailAll: (err) => {
         for (const staged of this.stagedByXfer.values()) {
           staged.doneReject?.(err);
@@ -651,6 +661,7 @@ export class NodeHandle {
           });
           s.stagedByXfer.set(xferId, staged);
           s.stagedByStream.set(sid, staged);
+          s.mux.clearClosed(sid);
         },
       });
 
@@ -679,8 +690,10 @@ export class NodeHandle {
       if (staged) {
         staged.onActivity = undefined;
         s.stagedByXfer.delete(staged.xferId);
-        s.stagedByStream.delete(staged.streamId);
-        s.mux.clearEarly(staged.streamId);
+        if (s.stagedByStream.get(staged.streamId) === staged) {
+          s.stagedByStream.delete(staged.streamId);
+          s.mux.closeStream(staged.streamId);
+        }
         await staged.cleanup();
       } else if (tempOwned && filePath) {
         await fsp.unlink(filePath).catch(() => {});
@@ -1130,7 +1143,7 @@ export class ConsoleHub {
           );
         }
       }
-      s = new NodeSession(nodeId, transportType);
+      s = new NodeSession(nodeId, transportType, this.logger);
       this.sessions.set(nodeId, s);
       becameOnline = true;
     } else {

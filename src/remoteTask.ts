@@ -853,11 +853,10 @@ export async function spawnStreamTask(
           captureOutput: opts.captureOutput,
           maxOutputBytes: opts.maxOutputBytes,
           onCleanup: () => {
-            ctx.mux.streamTasks.delete(sid);
-            ctx.mux.clearEarly(sid);
+            ctx.mux.unregisterTask(sid, createdTask);
           },
         });
-        ctx.mux.streamTasks.set(sid, createdTask);
+        ctx.mux.registerTask(sid, createdTask);
       },
     });
     const task = createdTask!;
@@ -865,8 +864,7 @@ export async function spawnStreamTask(
     return task;
   } catch (err) {
     if (createdTask) {
-      ctx.mux.streamTasks.delete(createdTask.streamId);
-      ctx.mux.clearEarly(createdTask.streamId);
+      ctx.mux.unregisterTask(createdTask.streamId, createdTask);
     }
     throw err;
   }

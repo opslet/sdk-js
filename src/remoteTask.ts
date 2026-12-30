@@ -207,6 +207,17 @@ function makeOutputChunk(
 
 const QUEUE_COMPACT_THRESHOLD = 64;
 
+interface RawOutputChunk {
+  stream: "stdout" | "stderr";
+  data: Buffer;
+}
+
+interface OutputSubscriber {
+  queue: Array<RawOutputChunk | null>;
+  head: number;
+  waiter?: () => void;
+}
+
 export class RemoteTask {
   public readonly taskId: string;
   public readonly streamId: number;
@@ -222,16 +233,13 @@ export class RemoteTask {
   private readonly maxOutputBytes?: number;
 
   private stdinSeq = 0;
-  private readonly outputChunks: Array<{ stream: "stdout" | "stderr"; data: Buffer }> = [];
+  private stdinChain: Promise<void> = Promise.resolve();
+  private readonly outputChunks: RawOutputChunk[] = [];
   private capturedBytes = 0;
   private outputTruncated = false;
 
-  private queue?: Array<OutputChunk | null>;
-  private queueHead = 0;
-  private queueWaiters: Array<() => void> = [];
+  private readonly outputSubscribers = new Set<OutputSubscriber>();
   private queueClosed = false;
-  private readonly stdoutDecoder = new StringDecoder("utf8");
-  private readonly stderrDecoder = new StringDecoder("utf8");
 
   private eofReceived = false;
   private eofWaiters: Array<() => void> = [];
@@ -273,39 +281,22 @@ export class RemoteTask {
     this.cleanupFn = opts.onCleanup;
   }
 
-  private wakeQueueWaiters(): void {
-    if (this.queueWaiters.length === 0) return;
-    const list = this.queueWaiters;
-    this.queueWaiters = [];
-    for (const fn of list) {
-      fn();
-    }
-  }
-
-  private pushQueue(item: OutputChunk | null): void {
-    if (item === null) {
-      if (this.queueClosed) return;
-      this.queueClosed = true;
-      if (this.queue) {
-        const remOut = this.stdoutDecoder.end();
-        if (remOut) {
-          this.queue.push(makeOutputChunk("stdout", Buffer.alloc(0), remOut));
-        }
-        const remErr = this.stderrDecoder.end();
-        if (remErr) {
-          this.queue.push(makeOutputChunk("stderr", Buffer.alloc(0), remErr));
-        }
-        this.queue.push(null);
+  private closeOutputQueues(): void {
+    if (this.queueClosed) return;
+    this.queueClosed = true;
+    for (const sub of this.outputSubscribers) {
+      sub.queue.push(null);
+      if (sub.waiter) {
+        const wake = sub.waiter;
+        sub.waiter = undefined;
+        wake();
       }
-      this.wakeQueueWaiters();
-      return;
     }
-    if (!this.queue) return;
-    this.queue.push(item);
-    this.wakeQueueWaiters();
+    this.outputSubscribers.clear();
   }
 
   private recordOutput(stream: "stdout" | "stderr", buf: Buffer): void {
+    if (this.queueClosed) return;
     if (this.captureOutput) {
       if (this.maxOutputBytes === undefined) {
         this.outputChunks.push({ stream, data: buf });
@@ -327,9 +318,16 @@ export class RemoteTask {
         }
       }
     }
-    if (this.queue) {
-      const decoder = stream === "stdout" ? this.stdoutDecoder : this.stderrDecoder;
-      this.pushQueue(makeOutputChunk(stream, buf, decoder.write(buf)));
+    if (this.outputSubscribers.size > 0) {
+      const item: RawOutputChunk = { stream, data: buf };
+      for (const sub of this.outputSubscribers) {
+        sub.queue.push(item);
+        if (sub.waiter) {
+          const wake = sub.waiter;
+          sub.waiter = undefined;
+          wake();
+        }
+      }
     }
   }
 
@@ -348,7 +346,7 @@ export class RemoteTask {
     this.eofWaiters = [];
     for (const fn of list) fn();
     if (this.exitData) {
-      this.pushQueue(null);
+      this.closeOutputQueues();
       this.runCleanup();
     }
   }
@@ -362,12 +360,12 @@ export class RemoteTask {
     const list = this.exitWaiters;
     this.exitWaiters = [];
     for (const fn of list) fn();
-    this.pushQueue(null);
+    this.closeOutputQueues();
     this.runCleanup();
   }
 
   async onFrame(frame: Frame): Promise<void> {
-    if (this.error) return;
+    if (this.error || this.queueClosed) return;
     if (frame.kind !== StreamKind.STDOUT && frame.kind !== StreamKind.STDERR) {
       return;
     }
@@ -436,7 +434,7 @@ export class RemoteTask {
     this.exitWaiters = [];
     for (const fn of list) fn();
     if (!this.expectEofFrame || this.eofReceived) {
-      this.pushQueue(null);
+      this.closeOutputQueues();
       this.runCleanup();
     }
   }
@@ -462,13 +460,13 @@ export class RemoteTask {
     this.stopHttpLogPoller();
     if (!this.exitData && !this.error) {
       this.error = new OpsletError(ErrorCode.INTERNAL_ERROR, reason);
-      this.markEof();
-      const list = this.exitWaiters;
-      this.exitWaiters = [];
-      for (const fn of list) fn();
-      this.pushQueue(null);
-      this.runCleanup();
     }
+    this.markEof();
+    const list = this.exitWaiters;
+    this.exitWaiters = [];
+    for (const fn of list) fn();
+    this.closeOutputQueues();
+    this.runCleanup();
   }
 
   startHttpLogPoller(
@@ -567,7 +565,19 @@ export class RemoteTask {
     })();
   }
 
-  async writeStdin(data: string | Uint8Array = "", eof = false): Promise<void> {
+  writeStdin(data: string | Uint8Array = "", eof = false): Promise<void> {
+    const snapshot =
+      typeof data === "string"
+        ? data
+        : data instanceof Uint8Array
+          ? Buffer.from(data)
+          : data;
+    const next = this.stdinChain.then(() => this.writeStdinImmediate(snapshot, eof));
+    this.stdinChain = next.catch(() => {});
+    return next;
+  }
+
+  private async writeStdinImmediate(data: string | Uint8Array, eof: boolean): Promise<void> {
     let buf: Buffer;
     if (typeof data === "string") {
       if (!data.includes("\0")) {
@@ -580,7 +590,7 @@ export class RemoteTask {
       }
       buf = Buffer.from(data, "utf8");
     } else {
-      buf = Buffer.from(data);
+      buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
       if (!buf.includes(0)) {
         const decoded = buf.toString("utf8");
         if (Buffer.from(decoded, "utf8").equals(buf)) {
@@ -643,55 +653,78 @@ export class RemoteTask {
   }
 
   async *output(): AsyncGenerator<OutputChunk, void, void> {
-    if (!this.queue) {
-      this.queue = [];
-      this.queueHead = 0;
-      for (const chunk of this.outputChunks) {
-        const decoder = chunk.stream === "stdout" ? this.stdoutDecoder : this.stderrDecoder;
-        this.queue.push(makeOutputChunk(chunk.stream, chunk.data, decoder.write(chunk.data)));
-      }
-      if (this.queueClosed) {
-        const remOut = this.stdoutDecoder.end();
-        if (remOut) {
-          this.queue.push(makeOutputChunk("stdout", Buffer.alloc(0), remOut));
-        }
-        const remErr = this.stderrDecoder.end();
-        if (remErr) {
-          this.queue.push(makeOutputChunk("stderr", Buffer.alloc(0), remErr));
-        }
-        this.queue.push(null);
-      }
+    let stdoutDecoder = new StringDecoder("utf8");
+    let stderrDecoder = new StringDecoder("utf8");
+
+    const snapshot = this.outputChunks.slice();
+    const snapshotTruncated = this.outputTruncated;
+    let sub: OutputSubscriber | undefined;
+    if (!this.queueClosed) {
+      sub = { queue: [], head: 0 };
+      this.outputSubscribers.add(sub);
     }
+
     try {
-      while (true) {
-        if (!this.queue || this.queueHead >= this.queue.length) {
-          if (this.queueClosed || !this.queue) break;
-          await new Promise<void>((resolve) => {
-            this.queueWaiters.push(resolve);
-          });
-          continue;
+      for (const chunk of snapshot) {
+        const decoder = chunk.stream === "stdout" ? stdoutDecoder : stderrDecoder;
+        yield makeOutputChunk(chunk.stream, chunk.data, decoder.write(chunk.data));
+      }
+
+      if (sub && snapshotTruncated) {
+        const remOut = stdoutDecoder.end();
+        stdoutDecoder = new StringDecoder("utf8");
+        if (remOut) {
+          yield makeOutputChunk("stdout", Buffer.alloc(0), remOut);
         }
-        const item = this.queue[this.queueHead];
-        this.queue[this.queueHead] = null;
-        this.queueHead += 1;
-        if (this.queueHead >= this.queue.length) {
-          this.queue.length = 0;
-          this.queueHead = 0;
-        } else if (
-          this.queueHead >= QUEUE_COMPACT_THRESHOLD &&
-          this.queueHead * 2 >= this.queue.length
-        ) {
-          this.queue.splice(0, this.queueHead);
-          this.queueHead = 0;
+        const remErr = stderrDecoder.end();
+        stderrDecoder = new StringDecoder("utf8");
+        if (remErr) {
+          yield makeOutputChunk("stderr", Buffer.alloc(0), remErr);
         }
-        if (item === undefined) continue;
-        if (item === null) break;
-        yield item;
+      }
+
+      if (sub) {
+        while (true) {
+          if (sub.head >= sub.queue.length) {
+            if (this.queueClosed) break;
+            await new Promise<void>((resolve) => {
+              sub.waiter = resolve;
+            });
+            continue;
+          }
+          const item = sub.queue[sub.head];
+          sub.queue[sub.head] = null;
+          sub.head += 1;
+          if (sub.head >= sub.queue.length) {
+            sub.queue.length = 0;
+            sub.head = 0;
+          } else if (
+            sub.head >= QUEUE_COMPACT_THRESHOLD &&
+            sub.head * 2 >= sub.queue.length
+          ) {
+            sub.queue.splice(0, sub.head);
+            sub.head = 0;
+          }
+          if (item === undefined) continue;
+          if (item === null) break;
+          const decoder = item.stream === "stdout" ? stdoutDecoder : stderrDecoder;
+          yield makeOutputChunk(item.stream, item.data, decoder.write(item.data));
+        }
+      }
+
+      const remOut = stdoutDecoder.end();
+      if (remOut) {
+        yield makeOutputChunk("stdout", Buffer.alloc(0), remOut);
+      }
+      const remErr = stderrDecoder.end();
+      if (remErr) {
+        yield makeOutputChunk("stderr", Buffer.alloc(0), remErr);
       }
     } finally {
-      this.queue = undefined;
-      this.queueHead = 0;
-      this.wakeQueueWaiters();
+      if (sub) {
+        this.outputSubscribers.delete(sub);
+        sub.waiter = undefined;
+      }
     }
   }
 
@@ -725,7 +758,7 @@ export class RemoteTask {
           });
         });
       }
-      this.pushQueue(null);
+      this.closeOutputQueues();
       if (this.pollerPromise) {
         await this.pollerPromise;
       }
@@ -750,7 +783,7 @@ export class RemoteTask {
       };
       return this.result;
     } finally {
-      this.pushQueue(null);
+      this.closeOutputQueues();
       this.runCleanup();
     }
   }

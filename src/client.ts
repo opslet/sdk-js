@@ -41,7 +41,6 @@ import {
   monoMs,
   peekRecord,
   RecType,
-  SEC_OVERHEAD,
   SecSession,
 } from "./sec.js";
 import { buildNodeTlsOptions, type TlsOptions } from "./tls.js";
@@ -351,11 +350,13 @@ export class DirectClient {
             return;
           }
           const buf = rawDataToBuffer(data);
+          const rec = peekRecord(buf);
           if (
-            buf.length >= SEC_OVERHEAD &&
-            buf[0] === 0x4f &&
-            buf[1] === 0x53 &&
-            buf[2] !== sec.expectedVerAlg
+            rec &&
+            rec.flags === RecType.AUTH_RESP &&
+            rec.sid !== 0n &&
+            rec.seq === 0n &&
+            rec.verAlg !== sec.expectedVerAlg
           ) {
             doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "encryption mode mismatch"));
             return;
@@ -548,20 +549,11 @@ export class DirectClient {
             ws.close(4401, "binary required");
             return;
           }
-          if (
-            buf.length >= SEC_OVERHEAD &&
-            buf[0] === 0x4f &&
-            buf[1] === 0x53 &&
-            buf[2] !== this.wsSec.expectedVerAlg
-          ) {
-            closed = true;
-            ws.close(4401, "encryption mode mismatch");
-            return;
-          }
           const rec = peekRecord(buf);
-          if (rec && rec.verAlg !== this.wsSec.expectedVerAlg) {
-            closed = true;
-            ws.close(4401, "encryption mode mismatch");
+          if (!rec || rec.flags === RecType.STATUS) {
+            logDebug(this.logger, "dropped invalid WS security record", {
+              status: "err",
+            });
             return;
           }
           if (
@@ -570,7 +562,12 @@ export class DirectClient {
           ) {
             this.wsSec.cancelHandshake();
           }
-          if (rec && rec.flags === RecType.AUTH_RESP && this.wsSec.hsInFlight) {
+          if (rec.flags === RecType.AUTH_RESP && this.wsSec.hsInFlight) {
+            if (rec.sid !== 0n && rec.seq === 0n && rec.verAlg !== this.wsSec.expectedVerAlg) {
+              closed = true;
+              ws.close(4401, "encryption mode mismatch");
+              return;
+            }
             if (!this.wsSec.handleResp(this.secretToken, "ws-dir:a2c", "ws-dir", buf)) {
               closed = true;
               ws.close(4401, "invalid rekey response");

@@ -1232,8 +1232,8 @@ test("crypto helpers preserve caller input Buffers and keep outputs intact", () 
 
   const reqNonce = sec.genNonceHex();
   const respNonce = sec.genNonceHex();
-  const reqK = sec.deriveHttpReqKey(skBuf, reqNonce, "node-a");
-  const respK = sec.deriveHttpRespKey(skBuf, reqNonce, respNonce, "node-a");
+  const reqK = sec.deriveHttpReqKey(skBuf, "node-a", reqNonce);
+  const respK = sec.deriveHttpRespKey(skBuf, "node-a", reqNonce, respNonce);
   assert.equal(isAllZero(reqK.key), false);
   assert.equal(isAllZero(respK.key), false);
   const reqKeySnap = Buffer.from(reqK.key);

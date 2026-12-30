@@ -420,9 +420,13 @@ export class StreamMux {
     }
   }
 
+  private static extractStreamId(v: unknown): number {
+    return typeof v === "number" && Number.isInteger(v) && v > 0 && v <= 0xffffffff ? v : 0;
+  }
+
   async deliverEvent(env: Envelope): Promise<boolean> {
     const data = env.data ?? {};
-    const sid = typeof data.stream_id === "number" ? data.stream_id : 0;
+    const sid = StreamMux.extractStreamId(data.stream_id);
     if (env.op === "exec.exit") {
       const task = this.streamTasks.get(sid);
       if (task) {
@@ -475,7 +479,7 @@ export class StreamMux {
 
   async dispatchEvent(env: Envelope): Promise<void> {
     const data = env.data ?? {};
-    const sid = typeof data.stream_id === "number" ? data.stream_id : 0;
+    const sid = StreamMux.extractStreamId(data.stream_id);
     const gen = this.resetGen;
     if (sid > 0) {
       let noFlusherYields = 0;

@@ -31,7 +31,6 @@ import {
   parseAuthSigEx,
   peekRecord,
   RecType,
-  SEC_OVERHEAD,
   SecSession,
   sha256Hex,
   verifyHttpReq,
@@ -337,7 +336,7 @@ function sendJson(
   let respNonce: string | undefined;
   if (reqCtx && reqCtx.encrypt && plain.length > 0) {
     respNonce = genNonceHex();
-    const { key, nonce } = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
+    const { key, nonce } = deriveHttpRespKey(reqCtx.sk, reqCtx.nodeId, reqCtx.reqNonce, respNonce);
     try {
       wireBody = chacha20Xor(key, nonce, plain);
     } finally {
@@ -370,7 +369,7 @@ function sendErr(
   let respNonce: string | undefined;
   if (reqCtx && reqCtx.encrypt && plain.length > 0) {
     respNonce = genNonceHex();
-    const { key, nonce } = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
+    const { key, nonce } = deriveHttpRespKey(reqCtx.sk, reqCtx.nodeId, reqCtx.reqNonce, respNonce);
     try {
       wireBody = chacha20Xor(key, nonce, plain);
     } finally {
@@ -692,7 +691,7 @@ export function attachToServer(
         return;
       }
       if (reqCtx.encrypt && preReadBody.length > 0) {
-        const { key, nonce } = deriveHttpReqKey(reqCtx.sk, reqCtx.reqNonce, reqCtx.nodeId);
+        const { key, nonce } = deriveHttpReqKey(reqCtx.sk, reqCtx.nodeId, reqCtx.reqNonce);
         try {
           preReadBody = chacha20Xor(key, nonce, preReadBody);
         } finally {
@@ -922,7 +921,7 @@ export function attachToServer(
         let respNonce: string | undefined;
         if (reqCtx.encrypt) {
           respNonce = genNonceHex();
-          const derived = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
+          const derived = deriveHttpRespKey(reqCtx.sk, reqCtx.nodeId, reqCtx.reqNonce, respNonce);
           respKey = derived.key;
           respIv = derived.nonce;
         }
@@ -1200,25 +1199,8 @@ export function attachToServer(
               ws.close(4401, "binary required");
               return;
             }
-            if (
-              sec &&
-              buf.length >= SEC_OVERHEAD &&
-              buf[0] === 0x4f &&
-              buf[1] === 0x53 &&
-              buf[2] !== sec.expectedVerAlg
-            ) {
-              logWarn(hub.logger, "reverse WS protocol mode mismatch", {
-                nodeId: authedNodeId ?? headerNodeId,
-                got: buf[2],
-                expected: sec.expectedVerAlg,
-              });
-              closed = true;
-              clearTimeout(hsTimer);
-              ws.close(4401);
-              return;
-            }
             const rec = peekRecord(buf);
-            if (!rec) {
+            if (!rec || rec.flags === RecType.STATUS) {
               if (!session) {
                 closed = true;
                 clearTimeout(hsTimer);
@@ -1226,19 +1208,19 @@ export function attachToServer(
               }
               return;
             }
-            if (sec && rec.verAlg !== sec.expectedVerAlg) {
-              logWarn(hub.logger, "reverse WS protocol mode mismatch", {
-                nodeId: authedNodeId ?? headerNodeId,
-                got: rec.verAlg,
-                expected: sec.expectedVerAlg,
-              });
-              closed = true;
-              clearTimeout(hsTimer);
-              ws.close(4401);
-              return;
-            }
 
             if (rec.flags === RecType.AUTH_INIT) {
+              if (sec && rec.sid === 0n && rec.seq === 0n && rec.verAlg !== sec.expectedVerAlg) {
+                logWarn(hub.logger, "reverse WS protocol mode mismatch", {
+                  nodeId: authedNodeId ?? headerNodeId,
+                  got: rec.verAlg,
+                  expected: sec.expectedVerAlg,
+                });
+                closed = true;
+                clearTimeout(hsTimer);
+                ws.close(4401);
+                return;
+              }
               const nid = SecSession.parseInitNodeId(buf);
               if (!nid || (headerNodeId && nid !== headerNodeId)) {
                 if (!session) {

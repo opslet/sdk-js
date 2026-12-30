@@ -207,6 +207,16 @@ test("JSON envelope codec and OpsletError mapping", () => {
   assert.equal(parsed.op, "exec.run");
   assert.deepEqual(parsed.data, { cmd: "echo hi" });
 
+  // isJsonEnvelope string branch accepts only RFC 8259 ASCII whitespace, rejecting BOM and Unicode spaces.
+  assert.equal(isJsonEnvelope(" \t\r\n{\"v\":1}"), true);
+  assert.equal(isJsonEnvelope(Buffer.from(" \t\r\n{\"v\":1}", "utf8")), true);
+  assert.equal(isJsonEnvelope("\ufeff{\"v\":1}"), false);
+  assert.equal(isJsonEnvelope(Buffer.from("\ufeff{\"v\":1}", "utf8")), false);
+  assert.equal(isJsonEnvelope("\u00a0{\"v\":1}"), false);
+  assert.equal(isJsonEnvelope("\u3000{\"v\":1}"), false);
+  assert.equal(isJsonEnvelope("   "), false);
+  assert.equal(isJsonEnvelope(""), false);
+
   const errEnv = makeRespErrEnvelope("js-1", "file.put.init", ErrorCode.CHECKSUM_MISMATCH, "bad");
   const parsedErr = parseEnvelope(serializeEnvelope(errEnv));
   assert.equal(parsedErr.err?.code, ErrorCode.CHECKSUM_MISMATCH);

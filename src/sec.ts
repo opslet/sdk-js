@@ -258,8 +258,8 @@ export function deriveSessionKeys(
 
 export function deriveHttpReqKey(
   sk: string | Buffer,
+  nodeId: string,
   reqNonceHex: string,
-  nodeId = "",
 ): { key: Buffer; nonce: Buffer } {
   if (!isLowerHex(reqNonceHex, 32)) {
     throw new Error("invalid reqNonceHex: expected 32 lowercase hex chars");
@@ -290,9 +290,9 @@ export function deriveHttpReqKey(
 
 export function deriveHttpRespKey(
   sk: string | Buffer,
+  nodeId: string,
   reqNonceHex: string,
   respNonceHex: string,
-  nodeId = "",
 ): { key: Buffer; nonce: Buffer } {
   if (!isLowerHex(reqNonceHex, 32) || !isLowerHex(respNonceHex, 32)) {
     throw new Error("invalid HTTP nonce hex: expected 32 lowercase hex chars");
@@ -1100,7 +1100,10 @@ export function peekRecord(data: Buffer): SecRecord | null {
   const verAlg = data[2];
   if (verAlg !== SEC_VER_ALG && verAlg !== SEC_VER_ALG_AEAD) return null;
   const flags = data[3];
-  if ((flags & 0xf8) !== 0 || flags < RecType.AUTH_INIT || flags > RecType.DATA_FRAME) {
+  if ((flags & 0xf8) !== 0 || flags < RecType.AUTH_INIT || flags > RecType.STATUS) {
+    return null;
+  }
+  if (flags === RecType.STATUS && verAlg !== SEC_VER_ALG_AEAD) {
     return null;
   }
   const sid = data.readBigUInt64BE(4);
@@ -1174,7 +1177,7 @@ export function sealRecord(
 }
 
 export function verifyRecordMac(data: Buffer, key: Buffer, aad: string | Buffer): boolean {
-  if (data.length < SEC_OVERHEAD) return false;
+  if (key.length === 0 || data.length < SEC_OVERHEAD) return false;
   const expected = computeRecMac(key, aad, data.subarray(0, data.length - SEC_MAC_SIZE));
   return crypto.timingSafeEqual(expected, data.subarray(data.length - SEC_MAC_SIZE));
 }
@@ -1290,6 +1293,10 @@ export function openMqttStatus(
   ) {
     return null;
   }
+  const ctxAad = Buffer.from(`mqtt:status:${fullStatusTopic}`, "utf8");
+  if (ctxAad.length > 0xffff) {
+    return null;
+  }
   const skIsCopy = typeof sk === "string";
   const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
   if (skBytes.length === 0) return null;
@@ -1305,7 +1312,7 @@ export function openMqttStatus(
     const nonce12 = okm.subarray(32, 44);
     const ct = pkt.subarray(SEC_HDR_SIZE, pkt.length - SEC_MAC_SIZE);
     const tag = pkt.subarray(pkt.length - SEC_MAC_SIZE);
-    return aeadOpen(kStatus, nonce12, buildAeadAad(`mqtt:status:${fullStatusTopic}`, hdr), ct, tag);
+    return aeadOpen(kStatus, nonce12, buildAeadAad(ctxAad, hdr), ct, tag);
   } finally {
     zeroBuffer(prk);
     zeroBuffer(okm);
@@ -1766,26 +1773,18 @@ export class SecSession {
     pkt: Buffer,
     nowMs?: number,
   ): { status: "ok" | "unknown_sid" | "ver_mismatch" | "err"; flags: number; payload: Buffer; sid: bigint } {
-    if (
-      pkt.length >= SEC_OVERHEAD &&
-      pkt[0] === 0x4f &&
-      pkt[1] === 0x53 &&
-      pkt[2] !== this.expectedVerAlg
-    ) {
-      return { status: "ver_mismatch", flags: pkt[3]!, payload: Buffer.alloc(0), sid: 0n };
-    }
     const rec = peekRecord(pkt);
     if (!rec) {
       return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: 0n };
-    }
-    if (rec.verAlg !== this.expectedVerAlg) {
-      return { status: "ver_mismatch", flags: rec.flags, payload: Buffer.alloc(0), sid: rec.sid };
     }
     if (rec.flags !== RecType.DATA_CTRL && rec.flags !== RecType.DATA_FRAME) {
       return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: 0n };
     }
     if (rec.sid === 0n || rec.seq === 0n) {
       return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: 0n };
+    }
+    if (rec.verAlg !== this.expectedVerAlg) {
+      return { status: "ver_mismatch", flags: 0, payload: Buffer.alloc(0), sid: 0n };
     }
 
     const now = nowMs ?? monoMs();

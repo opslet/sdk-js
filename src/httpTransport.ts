@@ -201,7 +201,7 @@ export class DirectHttpTransport {
 
   private encryptReqBody(body: Buffer, reqNonce: string): Buffer {
     if (!this.encrypt || body.length === 0) return body;
-    const { key, nonce } = deriveHttpReqKey(this.getToken(), reqNonce, "");
+    const { key, nonce } = deriveHttpReqKey(this.getToken(), "", reqNonce);
     try {
       return chacha20Xor(key, nonce, body);
     } finally {
@@ -215,7 +215,7 @@ export class DirectHttpTransport {
     if (!respNonce) {
       throw new OpsletError(ErrorCode.UNAUTHORIZED, "missing HTTP response nonce", op);
     }
-    const { key, nonce } = deriveHttpRespKey(this.getToken(), reqNonce, respNonce, "");
+    const { key, nonce } = deriveHttpRespKey(this.getToken(), "", reqNonce, respNonce);
     try {
       return chacha20Xor(key, nonce, body);
     } finally {
@@ -696,7 +696,7 @@ export class DirectHttpTransport {
             "file.put",
           );
         }
-        const { key, nonce } = deriveHttpReqKey(this.getToken(), reqNonce, "");
+        const { key, nonce } = deriveHttpReqKey(this.getToken(), "", reqNonce);
         try {
           wireSha = await computeEncryptedSha(new ChaCha20Stream(key, nonce));
           txCipher = new ChaCha20Stream(key, nonce);
@@ -1799,9 +1799,9 @@ export class DirectHttpTransport {
           }
           const { key, nonce } = deriveHttpRespKey(
             this.getToken(),
+            "",
             signed.reqNonce,
             headerCheck.respNonce,
-            "",
           );
           try {
             rxCipher = new ChaCha20Stream(key, nonce);

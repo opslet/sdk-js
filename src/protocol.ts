@@ -137,7 +137,14 @@ export function isBinaryFrame(buf: Uint8Array): boolean {
 
 export function isJsonEnvelope(buf: Uint8Array | string): boolean {
   if (typeof buf === "string") {
-    return buf.trimStart().startsWith("{");
+    for (let i = 0; i < buf.length; i += 1) {
+      const c = buf.charCodeAt(i);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+        continue;
+      }
+      return c === 0x7b;
+    }
+    return false;
   }
   for (let i = 0; i < buf.length; i += 1) {
     const b = buf[i];

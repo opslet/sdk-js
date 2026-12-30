@@ -64,7 +64,7 @@ new DirectClient(
     timeoutMs?: number;                 // Default: 30000
     tls?: TlsOptions;                   // Custom CA / mTLS (ca, cert, key, passphrase, rejectUnauthorized, servername)
     logger?: OpsletLogger;              // Optional diagnostic logger hook
-    wsPingIntervalMs?: number;          // Optional WS ping keepalive interval in ms (default: 0, disabled)
+    wsPingIntervalMs?: number;          // Optional WS ping keepalive interval in ms (default: 20000, i.e. 20s ping / 20s pong timeout; <= 0 disables)
     onDisconnect?: (reason: string) => void; // Callback on unexpected WS disconnect
     encrypt?: boolean;                  // Enable optional payload encryption (default: false; uses built-in node:crypto)
   },
@@ -76,7 +76,7 @@ new DirectClient(
 - **`tls`**: Optional `TlsOptions` (`ca`, `cert`, `key`, `passphrase`, `rejectUnauthorized`, `servername`), applied to `https://` and `wss://` connections; `cert` and `key` must be provided as a pair. `rejectUnauthorized: false` takes precedence over `ca`: when both are supplied, server certificate verification is skipped and `ca` is ignored.
 - Implements standard async disposal `[Symbol.asyncDispose]()` (supports `await using client = new DirectClient(...)` to automatically invoke `close()`).
 - **`transport`**:
-  - `"auto"` (default): Uses WebSocket only for `ws://`/`wss://` URLs. For `http://`/`https://` URLs, tries `<ws_base>/v1/ws` first (upgrade timeout `min(timeoutMs, 10000)` ms, binary auth handshake timeout `min(timeoutMs, 5000)` ms). If the post-upgrade binary auth handshake fails (including `4401`, verification failure, timeout, or disconnect/error during handshake), throws `OpsletError(ErrorCode.UNAUTHORIZED)` directly; all other connection/upgrade failures (including HTTP `401` on upgrade against an HTTP-only agent) fall back to HTTP.
+  - `"auto"` (default): Uses WebSocket only for `ws://`/`wss://` URLs. For `http://`/`https://` URLs, tries `<ws_base>/v1/ws` first (upgrade timeout `min(timeoutMs, 10000)` ms, binary auth handshake timeout `min(timeoutMs, 5000)` ms). If the post-upgrade binary auth handshake fails authentication (`4401`, `AUTH_RESP` verification failure, non-binary frame, or encryption mode mismatch), throws `OpsletError(ErrorCode.UNAUTHORIZED)` directly; all other connection, upgrade, or handshake transport failures (including handshake timeout, non-`4401` close, socket I/O errors, or HTTP `401` on upgrade against an HTTP-only agent) fall back to HTTP.
   - `"ws"` / `"http"`: Forces the specified transport without fallback.
 - Readonly property `activeTransport` returns the currently active `"ws" | "http" | undefined`.
 
@@ -151,7 +151,7 @@ Exposes readonly properties `taskId: string` and `streamId: number`, with the fo
 - `kill(): Promise<Record<string, unknown>>`: Invokes `exec.kill` for process-tree termination.
 - `status(): Promise<Record<string, unknown>>`: Invokes `exec.status` to query task state.
 - `log(options?: ExecLogOptions): Promise<Record<string, unknown>>`: Invokes `exec.log` to fetch a window of the combined log buffer (`{ offset?, limit? }`).
-- `wait(timeoutMs?: number): Promise<ExecResult>`: Waits for task completion and returns `{ taskId, exitCode, reason, stdout, stderr, truncated?, durationMs? }`.
+- `wait(timeoutMs?: number): Promise<ExecResult>`: Waits for task completion and returns `{ taskId, exitCode, reason, stdout, stderr, truncated, durationMs? }`.
 
 ---
 

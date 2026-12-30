@@ -64,7 +64,7 @@ new DirectClient(
     timeoutMs?: number;                 // 默认 30000
     tls?: TlsOptions;                   // 自定义 CA / mTLS (ca, cert, key, passphrase, rejectUnauthorized, servername)
     logger?: OpsletLogger;              // 可选诊断日志钩子
-    wsPingIntervalMs?: number;          // 可选 WS ping 保活间隔（毫秒，默认 0 关闭）
+    wsPingIntervalMs?: number;          // 可选 WS ping 保活间隔（毫秒，默认 20000，即 20s PING / 20s PONG 超时；传 <= 0 关闭）
     onDisconnect?: (reason: string) => void; // WS 意外断开回调
     encrypt?: boolean;                  // 启用可选载荷加密（默认 false；直接基于内置 node:crypto，零新增依赖）
   },
@@ -76,7 +76,7 @@ new DirectClient(
 - **`tls`**：可选 `TlsOptions`（`ca`、`cert`、`key`、`passphrase`、`rejectUnauthorized`、`servername`），作用于 `https://` 与 `wss://` 连接；`cert` 与 `key` 须成对提供。`rejectUnauthorized: false` 优先级高于 `ca`：同时提供时会跳过服务端证书校验并忽略 `ca`。
 - 支持标准异步资源释放 `[Symbol.asyncDispose]()`（可配合 `await using client = new DirectClient(...)` 自动调用 `close()`）。
 - **`transport`**：
-  - `"auto"`（默认）：`ws://`/`wss://` 地址仅使用 WebSocket；`http://`/`https://` 地址优先尝试 `<ws_base>/v1/ws`（升级超时 `min(timeoutMs, 10000)`ms、二进制鉴权握手超时 `min(timeoutMs, 5000)`ms），升级后二进制鉴权握手失败（含 `4401`、校验失败、超时或握手期间断连/出错）直接抛出 `OpsletError(ErrorCode.UNAUTHORIZED)`，其余建连/升级失败（含对纯 HTTP 受控端升级返回 `401`）自动降级至 HTTP。
+  - `"auto"`（默认）：`ws://`/`wss://` 地址仅使用 WebSocket；`http://`/`https://` 地址优先尝试 `<ws_base>/v1/ws`（升级超时 `min(timeoutMs, 10000)`ms、二进制鉴权握手超时 `min(timeoutMs, 5000)`ms），升级后二进制握手发生鉴权失败（`4401`、`AUTH_RESP` 验签失败、非二进制帧或加密模式不匹配）时直接抛出 `OpsletError(ErrorCode.UNAUTHORIZED)`，其余建连、升级或握手传输失败（含握手超时、非 `4401` 关闭、socket I/O 错误以及对纯 HTTP 受控端升级返回 `401`）自动降级至 HTTP。
   - `"ws"` / `"http"`：强制使用指定模式。
 - 只读属性 `activeTransport` 返回当前激活的 `"ws" | "http" | undefined`。
 
@@ -151,7 +151,7 @@ try {
 - `kill(): Promise<Record<string, unknown>>`：调用 `exec.kill` 强杀进程树。
 - `status(): Promise<Record<string, unknown>>`：调用 `exec.status` 查询状态。
 - `log(options?: ExecLogOptions): Promise<Record<string, unknown>>`：调用 `exec.log` 拉取合并日志窗口（`{ offset?, limit? }`）。
-- `wait(timeoutMs?: number): Promise<ExecResult>`：等待任务完成并返回 `{ taskId, exitCode, reason, stdout, stderr, truncated?, durationMs? }`。
+- `wait(timeoutMs?: number): Promise<ExecResult>`：等待任务完成并返回 `{ taskId, exitCode, reason, stdout, stderr, truncated, durationMs? }`。
 
 ---
 

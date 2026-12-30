@@ -74,6 +74,7 @@ export {
 };
 
 const FILE_ABORT_TIMEOUT_MS = 2000;
+const DEFAULT_WS_PING_INTERVAL_MS = 20_000;
 
 export interface ReloadOptions {
   force?: boolean;
@@ -147,7 +148,7 @@ export interface DirectClientOptions {
   timeoutMs?: number;
   tls?: TlsOptions;
   logger?: OpsletLogger;
-  /** Optional WebSocket ping keepalive interval in ms (0 disables keepalive). */
+  /** Optional WebSocket ping keepalive interval in ms (default: 20000; <= 0 disables keepalive). */
   wsPingIntervalMs?: number;
   /** Optional callback invoked when an active WebSocket connection drops unexpectedly. */
   onDisconnect?: (reason: string) => void;
@@ -189,12 +190,12 @@ export class DirectClient {
   private activeTransportMode?: "http" | "ws";
   private connectPromise?: Promise<void>;
   private connectGen = 0;
+  private connectingWs?: WebSocket;
   private ws?: WebSocket;
   private wsSec?: SecSession;
   private wsPingTimer?: ReturnType<typeof setInterval>;
   private readonly httpTasks = new Set<RemoteTask>();
   private readonly mux: StreamMux;
-  private dispatchChain: Promise<void> = Promise.resolve();
   private wsSendChain: Promise<void> = Promise.resolve();
 
   private get pendingRpcs() {
@@ -227,7 +228,15 @@ export class DirectClient {
     }
     this.url = url;
     this.secretToken = token;
-    this.requestedTransport = options.transport ?? "auto";
+    const transport = options.transport === undefined ? "auto" : options.transport;
+    if (transport !== "auto" && transport !== "http" && transport !== "ws") {
+      throw new OpsletError(
+        ErrorCode.BAD_REQUEST,
+        `invalid transport: ${String(transport)} (expected "auto", "http", or "ws")`,
+        "client.init",
+      );
+    }
+    this.requestedTransport = transport;
     this.timeoutMs = options.timeoutMs ?? 30000;
     this.tlsOpts = buildNodeTlsOptions(options.tls);
     this.logger = options.logger;
@@ -243,7 +252,7 @@ export class DirectClient {
     this.wsPingIntervalMs =
       options.wsPingIntervalMs !== undefined && Number.isFinite(options.wsPingIntervalMs)
         ? Math.max(0, Math.trunc(options.wsPingIntervalMs))
-        : 0;
+        : DEFAULT_WS_PING_INTERVAL_MS;
     this.onDisconnectCb = options.onDisconnect;
     if (options.encrypt !== undefined && typeof options.encrypt !== "boolean") {
       throw new OpsletError(ErrorCode.BAD_REQUEST, "encrypt must be a boolean");
@@ -329,6 +338,9 @@ export class DirectClient {
     try {
       const initPkt = sec.buildInit(this.secretToken, "ws-dir:c2a", "");
       const hsTimeoutMs = Math.min(this.timeoutMs, HANDSHAKE_TIMEOUT_MS);
+      if (!(hsTimeoutMs > 0)) {
+        throw new OpsletError(ErrorCode.TIMEOUT, "WS handshake timed out");
+      }
 
       await new Promise<void>((resolve, reject) => {
         let settled = false;
@@ -342,6 +354,9 @@ export class DirectClient {
           if (settled) return;
           settled = true;
           cleanup();
+          if (ws.listenerCount("error") === 0) {
+            ws.on("error", () => {});
+          }
           reject(err);
         };
         const onMessage = (data: RawData, isBinary: boolean) => {
@@ -381,15 +396,16 @@ export class DirectClient {
               ),
             );
           } else {
-            doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake closed (${code})`));
+            doneErr(new OpsletError(ErrorCode.INTERNAL_ERROR, `WS handshake closed (${code})`));
           }
         };
         const onError = (err: Error) => {
-          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake error: ${err.message}`));
+          doneErr(new OpsletError(ErrorCode.INTERNAL_ERROR, `WS handshake error: ${err.message}`));
         };
         const timer = setTimeout(() => {
-          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "WS handshake timed out"));
+          doneErr(new OpsletError(ErrorCode.TIMEOUT, "WS handshake timed out"));
         }, hsTimeoutMs);
+        timer.unref?.();
         const cleanup = () => {
           clearTimeout(timer);
           ws.off("message", onMessage);
@@ -399,13 +415,25 @@ export class DirectClient {
         ws.on("message", onMessage);
         ws.once("close", onClose);
         ws.once("error", onError);
-        ws.send(initPkt, { binary: true }, (err) => {
-          if (err) {
-            doneErr(
-              new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake send failed: ${err.message}`),
-            );
-          }
-        });
+        try {
+          ws.send(initPkt, { binary: true }, (err) => {
+            if (err) {
+              doneErr(
+                new OpsletError(
+                  ErrorCode.INTERNAL_ERROR,
+                  `WS handshake send failed: ${err.message}`,
+                ),
+              );
+            }
+          });
+        } catch (err) {
+          doneErr(
+            new OpsletError(
+              ErrorCode.INTERNAL_ERROR,
+              `WS handshake send failed: ${err instanceof Error ? err.message : String(err)}`,
+            ),
+          );
+        }
       });
 
       return sec;
@@ -433,7 +461,10 @@ export class DirectClient {
   }
 
   private async doConnect(gen: number, forceWs = false): Promise<void> {
-    if (this.activeTransportMode && (!forceWs || this.activeTransportMode === "ws")) {
+    if (
+      this.activeTransportMode &&
+      (this.activeTransportMode === "ws" ? this.ws?.readyState === WebSocket.OPEN : !forceWs)
+    ) {
       return;
     }
     const u = new URL(this.url);
@@ -444,23 +475,28 @@ export class DirectClient {
 
     if (want === "ws" || want === "auto") {
       const wsUrl = buildWsUrl(this.url);
+      let sock: WebSocket | undefined;
       try {
+        const noopError = () => {};
         const ws = await new Promise<WebSocket>((resolve, reject) => {
           const isWss = wsUrl.startsWith("wss://");
-          const sock = new WebSocket(wsUrl, {
+          const currentSock = new WebSocket(wsUrl, {
             handshakeTimeout: Math.min(this.timeoutMs, 10000),
             maxPayload: 2 * 1024 * 1024,
             ...(isWss ? this.tlsOpts : {}),
           });
+          sock = currentSock;
+          this.connectingWs = currentSock;
           const onOpen = () => {
+            currentSock.on("error", noopError);
             cleanup();
-            resolve(sock);
+            resolve(currentSock);
           };
           const onUnexpected = (_req: unknown, res: http.IncomingMessage) => {
+            currentSock.on("error", noopError);
             cleanup();
-            sock.on("error", () => {});
             res.resume();
-            sock.terminate();
+            currentSock.terminate();
             if (res.statusCode === 401 && want === "ws") {
               reject(
                 new OpsletError(
@@ -473,51 +509,67 @@ export class DirectClient {
             }
           };
           const onError = (err: Error) => {
+            currentSock.on("error", noopError);
             cleanup();
-            sock.on("error", () => {});
-            sock.terminate();
+            currentSock.terminate();
             reject(err);
           };
-          const cleanup = () => {
-            sock.off("open", onOpen);
-            sock.off("unexpected-response", onUnexpected);
-            sock.off("error", onError);
+          const onClose = () => {
+            currentSock.on("error", noopError);
+            cleanup();
+            reject(new Error("WebSocket closed before open"));
           };
-          sock.once("open", onOpen);
-          sock.once("unexpected-response", onUnexpected);
-          sock.once("error", onError);
+          const cleanup = () => {
+            currentSock.off("open", onOpen);
+            currentSock.off("unexpected-response", onUnexpected);
+            currentSock.off("error", onError);
+            currentSock.off("close", onClose);
+          };
+          currentSock.once("open", onOpen);
+          currentSock.once("unexpected-response", onUnexpected);
+          currentSock.once("error", onError);
+          currentSock.once("close", onClose);
         });
         if (this.connectGen !== gen) {
-          ws.on("error", () => {});
           ws.terminate();
-          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "client.connect");
         }
         let sec: SecSession;
         try {
           sec = await this.performWsHandshake(ws);
         } catch (hsErr) {
-          ws.on("error", () => {});
           ws.terminate();
           throw hsErr;
         }
         if (this.connectGen !== gen) {
           sec.reset();
-          ws.on("error", () => {});
           ws.terminate();
-          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "client.connect");
         }
+        const prevWs = this.ws;
+        this.stopWsKeepalive();
         this.wsSec?.reset();
         this.ws = ws;
         this.wsSec = sec;
+        this.wsSendChain = Promise.resolve();
         this.activeTransportMode = "ws";
         this.attachWsHandlers(ws);
+        ws.off("error", noopError);
         this.startWsKeepalive(ws);
+        if (prevWs && prevWs !== ws) {
+          prevWs.on("error", () => {});
+          try {
+            prevWs.terminate();
+          } catch {
+            // ignore cleanup errors on replaced socket
+          }
+        }
         return;
       } catch (err) {
-        if (
-          err instanceof OpsletError &&
-          (err.code === ErrorCode.UNAUTHORIZED || this.connectGen !== gen)
-        ) {
+        if (this.connectGen !== gen) {
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "client.connect");
+        }
+        if (err instanceof OpsletError && err.code === ErrorCode.UNAUTHORIZED) {
           throw err;
         }
         if (want === "ws") {
@@ -527,11 +579,15 @@ export class DirectClient {
           url: this.url,
           error: err instanceof Error ? err.message : String(err),
         });
+      } finally {
+        if (sock && this.connectingWs === sock) {
+          this.connectingWs = undefined;
+        }
       }
     }
 
     if (this.connectGen !== gen) {
-      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "client.connect");
     }
     this.httpTransport.setBaseUrl(this.url);
     this.activeTransportMode = "http";
@@ -539,9 +595,10 @@ export class DirectClient {
 
   private attachWsHandlers(ws: WebSocket): void {
     let closed = false;
+    let dispatchChain: Promise<void> = Promise.resolve();
     ws.on("message", (data: RawData, isBinary: boolean) => {
       const buf = rawDataToBuffer(data);
-      this.dispatchChain = this.dispatchChain
+      dispatchChain = dispatchChain
         .then(async () => {
           if (closed || this.ws !== ws || !this.wsSec) return;
           if (!isBinary) {
@@ -620,6 +677,7 @@ export class DirectClient {
       this.ws = undefined;
       this.wsSec?.reset();
       this.wsSec = undefined;
+      this.wsSendChain = Promise.resolve();
       if (this.activeTransportMode === "ws") {
         this.activeTransportMode = undefined;
       }
@@ -635,6 +693,7 @@ export class DirectClient {
       this.ws = undefined;
       this.wsSec?.reset();
       this.wsSec = undefined;
+      this.wsSendChain = Promise.resolve();
       if (this.activeTransportMode === "ws") {
         this.activeTransportMode = undefined;
       }
@@ -649,13 +708,24 @@ export class DirectClient {
     this.connectGen += 1;
     this.connectPromise = undefined;
     this.stopWsKeepalive();
+    const pendingWs = this.connectingWs;
+    this.connectingWs = undefined;
     const sock = this.ws;
     this.ws = undefined;
     this.wsSec?.reset();
     this.wsSec = undefined;
+    this.wsSendChain = Promise.resolve();
     this.activeTransportMode = undefined;
     this.httpTransport.close();
     this.failAllPending("client closed");
+    if (pendingWs && pendingWs !== sock) {
+      pendingWs.on("error", () => {});
+      try {
+        pendingWs.terminate();
+      } catch {
+        // ignore cleanup errors on in-flight socket
+      }
+    }
     if (sock) {
       await new Promise<void>((resolve) => {
         if (sock.readyState === WebSocket.CLOSED) {
@@ -716,40 +786,54 @@ export class DirectClient {
   }
 
   private async wsSendText(text: string): Promise<void> {
+    const targetWs = this.ws;
+    const targetSec = this.wsSec;
+    if (!targetWs || !targetSec || targetWs.readyState !== WebSocket.OPEN) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "websocket not connected");
+    }
     return this.enqueueWsSend(async () => {
-      const ws = this.ws;
-      const wsSec = this.wsSec;
-      if (!ws || !wsSec || ws.readyState !== WebSocket.OPEN) {
+      if (
+        this.ws !== targetWs ||
+        this.wsSec !== targetSec ||
+        targetWs.readyState !== WebSocket.OPEN
+      ) {
         throw new OpsletError(ErrorCode.INTERNAL_ERROR, "websocket not connected");
       }
-      const { pkt, needRekey } = wsSec.wrapData(
+      const { pkt, needRekey } = targetSec.wrapData(
         RecType.DATA_CTRL,
         "ws-dir:c2a",
         Buffer.from(text, "utf8"),
       );
       await new Promise<void>((resolve, reject) => {
-        ws.send(pkt, { binary: true }, (err) => (err ? reject(err) : resolve()));
+        targetWs.send(pkt, { binary: true }, (err) => (err ? reject(err) : resolve()));
       });
       if (needRekey) {
-        await this.maybeStartWsRekey(ws, wsSec);
+        await this.maybeStartWsRekey(targetWs, targetSec);
       }
     });
   }
 
   private async wsSendFrame(frame: FrameInput): Promise<void> {
     const encoded = encodeFrame(frame);
+    const targetWs = this.ws;
+    const targetSec = this.wsSec;
+    if (!targetWs || !targetSec || targetWs.readyState !== WebSocket.OPEN) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "websocket not connected");
+    }
     return this.enqueueWsSend(async () => {
-      const ws = this.ws;
-      const wsSec = this.wsSec;
-      if (!ws || !wsSec || ws.readyState !== WebSocket.OPEN) {
+      if (
+        this.ws !== targetWs ||
+        this.wsSec !== targetSec ||
+        targetWs.readyState !== WebSocket.OPEN
+      ) {
         throw new OpsletError(ErrorCode.INTERNAL_ERROR, "websocket not connected");
       }
-      const { pkt, needRekey } = wsSec.wrapData(RecType.DATA_FRAME, "ws-dir:c2a", encoded);
+      const { pkt, needRekey } = targetSec.wrapData(RecType.DATA_FRAME, "ws-dir:c2a", encoded);
       await new Promise<void>((resolve, reject) => {
-        ws.send(pkt, { binary: true }, (err) => (err ? reject(err) : resolve()));
+        targetWs.send(pkt, { binary: true }, (err) => (err ? reject(err) : resolve()));
       });
       if (needRekey) {
-        await this.maybeStartWsRekey(ws, wsSec);
+        await this.maybeStartWsRekey(targetWs, targetSec);
       }
     });
   }
@@ -1072,25 +1156,32 @@ export class DirectClient {
   }
 
   private async ensureWsConnectedForResume(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.activeTransportMode === "ws") {
-      return;
-    }
-    if (this.connectPromise) {
-      await this.connectPromise;
+    const gen = this.connectGen;
+    for (;;) {
+      if (this.connectGen !== gen) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
+      }
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.activeTransportMode === "ws") {
         return;
       }
-    }
-    const gen = this.connectGen;
-    const pending = this.doConnect(gen, true).finally(() => {
-      if (this.connectPromise === pending) {
-        this.connectPromise = undefined;
+      if (this.connectPromise) {
+        await this.connectPromise;
+        continue;
       }
-    });
-    this.connectPromise = pending;
-    await pending;
-    if (this.activeTransportMode !== "ws" || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "WebSocket not connected");
+      const pending = this.doConnect(gen, true).finally(() => {
+        if (this.connectPromise === pending) {
+          this.connectPromise = undefined;
+        }
+      });
+      this.connectPromise = pending;
+      await pending;
+      if (this.connectGen !== gen) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
+      }
+      if (this.activeTransportMode !== "ws" || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "WebSocket not connected");
+      }
+      return;
     }
   }
 

@@ -560,3 +560,46 @@ test("RemoteTask.onFrame accepts pre-EOF data after onExit and ignores late fram
   }
   assert.equal(replayed.join(""), "before-eof-final");
 });
+
+test("RemoteTask.wait() always returns boolean truncated (false when not truncated, true when truncated)", async () => {
+  const fullTask = new RemoteTask({
+    taskId: "task-not-truncated",
+    streamId: 306,
+    expectEofFrame: true,
+    rpcFn: async () => ({}),
+  });
+  await fullTask.onFrame({
+    ver: PROTO_VER,
+    flags: FLAG_EOF,
+    kind: StreamKind.STDOUT,
+    streamId: 306,
+    seq: 0,
+    payload: Buffer.from("hello", "utf8"),
+  });
+  fullTask.onExit({ task_id: "task-not-truncated", exit_code: 0, reason: "ok" });
+  const fullRes = await fullTask.wait();
+  assert.equal(typeof fullRes.truncated, "boolean");
+  assert.equal(fullRes.truncated, false);
+  assert.equal(fullRes.stdout, "hello");
+
+  const truncTask = new RemoteTask({
+    taskId: "task-truncated",
+    streamId: 307,
+    expectEofFrame: true,
+    maxOutputBytes: 4,
+    rpcFn: async () => ({}),
+  });
+  await truncTask.onFrame({
+    ver: PROTO_VER,
+    flags: FLAG_EOF,
+    kind: StreamKind.STDOUT,
+    streamId: 307,
+    seq: 0,
+    payload: Buffer.from("hello world", "utf8"),
+  });
+  truncTask.onExit({ task_id: "task-truncated", exit_code: 0, reason: "ok" });
+  const truncRes = await truncTask.wait();
+  assert.equal(typeof truncRes.truncated, "boolean");
+  assert.equal(truncRes.truncated, true);
+  assert.equal(truncRes.stdout, "hell");
+});

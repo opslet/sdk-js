@@ -47,7 +47,7 @@ export interface ExecResult {
   reason: string;
   stdout: string;
   stderr: string;
-  truncated?: boolean;
+  truncated: boolean;
   durationMs?: number;
 }
 
@@ -778,7 +778,7 @@ export class RemoteTask {
         reason: typeof ed.reason === "string" ? ed.reason : "ok",
         stdout: Buffer.concat(stdoutBufs).toString("utf8"),
         stderr: Buffer.concat(stderrBufs).toString("utf8"),
-        truncated: this.outputTruncated || undefined,
+        truncated: this.outputTruncated,
         durationMs: typeof ed.duration_ms === "number" ? ed.duration_ms : undefined,
       };
       return this.result;

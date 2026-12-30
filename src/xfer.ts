@@ -1597,6 +1597,14 @@ export async function putFileViaStream(
           lastErr = connErr;
           consecutiveFailures += 1;
           if (!isRecoverableStreamError(connErr) || consecutiveFailures >= effMaxFails) {
+            if (resumeId) {
+              const reason =
+                (connErr instanceof Error ? connErr.message : String(connErr)) ||
+                "transfer aborted: connection lost";
+              await Promise.resolve()
+                .then(() => ctx.sendFileAbort("", 0, reason, resumeId))
+                .catch(() => {});
+            }
             throw connErr;
           }
           continue;

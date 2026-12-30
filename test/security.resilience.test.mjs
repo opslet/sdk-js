@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
@@ -592,7 +593,9 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       );
       assert.equal(putInitCount, 1);
       assert.equal(wsSess.transportType, "http");
-      assert.equal(wsSess.pendingMsgs.length, 0);
+      assert.equal(wsSess.pendingMsgs.length, 1);
+      assert.equal(wsSess.pendingMsgs[0].op, "file.abort");
+      assert.equal(wsSess.pendingMsgs[0].data.resume_id, "res-put-fb-1");
       assert.equal(wsSess.streamSenders.size, 0);
       assert.equal(wsSess.pendingRpcs.size, 0);
     }
@@ -655,7 +658,9 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       }
       assert.equal(putInitCount, 1);
       assert.equal(reg.session.transportType, "http");
-      assert.equal(reg.session.pendingMsgs.length, 0);
+      assert.equal(reg.session.pendingMsgs.length, 1);
+      assert.equal(reg.session.pendingMsgs[0].op, "file.abort");
+      assert.equal(reg.session.pendingMsgs[0].data.resume_id, "res-put-fb-2");
       assert.equal(reg.session.streamSenders.size, 0);
     }
 
@@ -7480,4 +7485,195 @@ test("ConsoleHub.resolveSecret returns null for empty nodeId and _sendFileAbort 
     await hubStatic.close();
     await hubProv.close();
   }
+});
+
+test("DirectClient validates transport and defaults wsPingIntervalMs to 20000", async () => {
+  for (const badTransport of ["https", "websocket", "", null, 123]) {
+    assert.throws(
+      () => new DirectClient("http://127.0.0.1:1", TOKEN, { transport: badTransport }),
+      (err) =>
+        err instanceof OpsletError &&
+        err.code === ErrorCode.BAD_REQUEST &&
+        err.op === "client.init",
+    );
+  }
+
+  for (const goodTransport of [undefined, "auto", "http", "ws"]) {
+    const c = new DirectClient("http://127.0.0.1:1", TOKEN, { transport: goodTransport });
+    assert.equal(c.requestedTransport, goodTransport ?? "auto");
+    assert.equal(c["wsPingIntervalMs"], 20000);
+    await c.close();
+  }
+
+  const cDisabledZero = new DirectClient("http://127.0.0.1:1", TOKEN, { wsPingIntervalMs: 0 });
+  const cDisabledNeg = new DirectClient("http://127.0.0.1:1", TOKEN, { wsPingIntervalMs: -500 });
+  const cNonFinite = new DirectClient("http://127.0.0.1:1", TOKEN, { wsPingIntervalMs: Number.NaN });
+  const cInf = new DirectClient("http://127.0.0.1:1", TOKEN, {
+    wsPingIntervalMs: Number.POSITIVE_INFINITY,
+  });
+  const cCustom = new DirectClient("http://127.0.0.1:1", TOKEN, { wsPingIntervalMs: 5000 });
+  try {
+    assert.equal(cDisabledZero["wsPingIntervalMs"], 0);
+    assert.equal(cDisabledNeg["wsPingIntervalMs"], 0);
+    assert.equal(cNonFinite["wsPingIntervalMs"], 20000);
+    assert.equal(cInf["wsPingIntervalMs"], 20000);
+    assert.equal(cCustom["wsPingIntervalMs"], 5000);
+  } finally {
+    await Promise.all([
+      cDisabledZero.close(),
+      cDisabledNeg.close(),
+      cNonFinite.close(),
+      cInf.close(),
+      cCustom.close(),
+    ]);
+  }
+});
+
+test("DirectClient.close() immediately aborts in-flight WS upgrade and binary auth handshake", async () => {
+  // 1. Stalled TCP/HTTP upgrade server (accepts socket, never replies)
+  const acceptedSockets = new Set();
+  const stalledServer = net.createServer((socket) => {
+    acceptedSockets.add(socket);
+    socket.on("close", () => acceptedSockets.delete(socket));
+  });
+  await new Promise((r) => stalledServer.listen(0, "127.0.0.1", r));
+  const stalledPort = stalledServer.address().port;
+
+  // 2. WS server that completes HTTP upgrade, receives AUTH_INIT, but never sends AUTH_RESP
+  const httpServer = http.createServer();
+  const wss = new WebSocketServer({ server: httpServer, path: "/v1/ws" });
+  const hsSockets = new Set();
+  let onAuthInitSeen = null;
+  wss.on("connection", (ws) => {
+    hsSockets.add(ws);
+    ws.on("close", () => hsSockets.delete(ws));
+    ws.once("message", () => {
+      if (onAuthInitSeen) {
+        const fn = onAuthInitSeen;
+        onAuthInitSeen = null;
+        fn();
+      }
+    });
+  });
+  await new Promise((r) => httpServer.listen(0, "127.0.0.1", r));
+  const hsPort = httpServer.address().port;
+
+  try {
+    for (const transport of ["ws", "auto"]) {
+      // Phase A: close() during WS upgrade
+      let onAccepted;
+      const acceptedPromise = new Promise((r) => {
+        onAccepted = r;
+      });
+      stalledServer.once("connection", onAccepted);
+
+      const clientUpgrade = new DirectClient(`http://127.0.0.1:${stalledPort}`, TOKEN, {
+        transport,
+        timeoutMs: 10000,
+      });
+      const connectPromise = clientUpgrade.connect();
+      await acceptedPromise;
+
+      const t0 = Date.now();
+      await clientUpgrade.close();
+      await assert.rejects(
+        () => connectPromise,
+        (err) =>
+          err instanceof OpsletError &&
+          err.code === ErrorCode.INTERNAL_ERROR &&
+          err.msg === "client closed" &&
+          err.op === "client.connect",
+      );
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 1000, `upgrade close(${transport}) took too long: ${elapsed}ms`);
+      assert.equal(clientUpgrade.activeTransport, undefined);
+      assert.equal(clientUpgrade["connectingWs"], undefined);
+
+      // Phase B: close() during binary AUTH handshake
+      const authInitReceived = new Promise((r) => {
+        onAuthInitSeen = r;
+      });
+      const clientHs = new DirectClient(`http://127.0.0.1:${hsPort}`, TOKEN, {
+        transport,
+        timeoutMs: 10000,
+      });
+      const hsConnectPromise = clientHs.connect();
+      await authInitReceived;
+
+      const t1 = Date.now();
+      await clientHs.close();
+      await assert.rejects(
+        () => hsConnectPromise,
+        (err) =>
+          err instanceof OpsletError &&
+          err.code === ErrorCode.INTERNAL_ERROR &&
+          err.msg === "client closed" &&
+          err.op === "client.connect",
+      );
+      const hsElapsed = Date.now() - t1;
+      assert.ok(hsElapsed < 1000, `handshake close(${transport}) took too long: ${hsElapsed}ms`);
+      assert.equal(clientHs.activeTransport, undefined);
+      assert.equal(clientHs["connectingWs"], undefined);
+    }
+  } finally {
+    for (const s of acceptedSockets) s.destroy();
+    for (const ws of hsSockets) ws.terminate();
+    await new Promise((r) => stalledServer.close(r));
+    await new Promise((r) => wss.close(r));
+    await new Promise((r) => httpServer.close(r));
+  }
+});
+
+test("putFileViaStream sends file.abort with resumeId when ensureConnected fails without masking connErr", async () => {
+  const mux = new StreamMux();
+  const aborts = [];
+  const connErr = new OpsletError(ErrorCode.NOT_FOUND, "node session gone", "file.put");
+
+  await assert.rejects(
+    () =>
+      putFileViaStream(
+        Buffer.from("payload-for-abort-on-reconnect-fail"),
+        "/tmp/remote.bin",
+        {
+          overwrite: true,
+          chunkSize: 32768,
+          ackTimeoutMs: 100,
+        },
+        {
+          mux,
+          rpc: async (op, _data, opts) => {
+            assert.equal(op, "file.put.init");
+            const reply = {
+              xfer_id: "x-conn-fail-1",
+              stream_id: 901,
+              resume_id: "res-conn-fail-1",
+              chunk_size: 32768,
+              window: 4,
+            };
+            opts?.onReply?.(reply);
+            return reply;
+          },
+          sendFrame: async () => {
+            throw new OpsletError(ErrorCode.INTERNAL_ERROR, "transient socket drop");
+          },
+          sendEvent: async () => {},
+          sendFileAbort: async (xferId, streamId, reason, resumeId) => {
+            aborts.push({ xferId, streamId, reason, resumeId });
+            throw new Error("best-effort abort failed");
+          },
+          ensureConnected: async () => {
+            throw connErr;
+          },
+        },
+      ),
+    (err) => err === connErr,
+  );
+
+  assert.equal(aborts.length, 1);
+  assert.deepEqual(aborts[0], {
+    xferId: "",
+    streamId: 0,
+    reason: connErr.message,
+    resumeId: "res-conn-fail-1",
+  });
 });

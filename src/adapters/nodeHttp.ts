@@ -28,12 +28,14 @@ import {
   type HttpReqContext,
   HttpVerifyStatus,
   isValidNodeId,
+  parseAuthSigEx,
   peekRecord,
   RecType,
   SEC_OVERHEAD,
   SecSession,
   sha256Hex,
   verifyHttpReq,
+  verifyRecordMac,
 } from "../sec.js";
 
 export const DEFAULT_MAX_CTRL_BODY_BYTES = 2 * 1024 * 1024;
@@ -564,6 +566,40 @@ export function attachToServer(
       return;
     }
 
+    const hdrAuth = getSingleHeader(req, "authorization");
+    const hdrTs = getSingleHeader(req, "x-opslet-ts");
+    const hdrNonce = getSingleHeader(req, "x-opslet-nonce");
+    const hdrContentSha256 = getSingleHeader(req, "x-opslet-content-sha256");
+
+    // Pre-verify auth header format and HMAC before resolveEncrypt so
+    // unauthenticated callers cannot trigger encryptProvider or probe encryption config.
+    const parsedAuth = parseAuthSigEx(hdrAuth);
+    if (!parsedAuth) {
+      sendErr(res, 401, ErrorCode.UNAUTHORIZED, "unauthorized", "sys.auth");
+      return;
+    }
+    const preVr = verifyHttpReq(
+      sk,
+      method,
+      fullPath,
+      rawQuery,
+      nodeId,
+      hdrAuth,
+      hdrTs,
+      hdrNonce,
+      hdrContentSha256,
+      {
+        expectedEncrypt: parsedAuth.encrypt,
+        actualBodySha256Hex: undefined,
+        nonceCache: undefined,
+        scopeKey: nodeId,
+      },
+    );
+    if (preVr.status !== HttpVerifyStatus.OK && preVr.status !== HttpVerifyStatus.ERR_SKEW) {
+      sendErr(res, 401, ErrorCode.UNAUTHORIZED, "unauthorized", "sys.auth");
+      return;
+    }
+
     let expectEncrypt: boolean;
     try {
       expectEncrypt = await hub.resolveEncrypt(nodeId);
@@ -583,10 +619,10 @@ export function attachToServer(
       fullPath,
       rawQuery,
       nodeId,
-      getSingleHeader(req, "authorization"),
-      getSingleHeader(req, "x-opslet-ts"),
-      getSingleHeader(req, "x-opslet-nonce"),
-      getSingleHeader(req, "x-opslet-content-sha256"),
+      hdrAuth,
+      hdrTs,
+      hdrNonce,
+      hdrContentSha256,
       {
         actualBodySha256Hex: method === "POST" ? undefined : EMPTY_SHA256_HEX,
         nonceCache: hub.httpNonceCache,
@@ -1220,7 +1256,20 @@ export function attachToServer(
                 }
                 return;
               }
-              const sk = await hub.resolveSecret(nid);
+              let sk: string | null;
+              try {
+                sk = await hub.resolveSecret(nid);
+              } catch (err) {
+                logWarn(hub.logger, "resolveSecret failed for reverse WS", {
+                  nodeId: nid,
+                  rekey: Boolean(session),
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                if (!session) {
+                  closeWs("internal error", 1011);
+                }
+                return;
+              }
               if (closed) return;
               if (!sk) {
                 if (!session) {
@@ -1230,7 +1279,25 @@ export function attachToServer(
                 }
                 return;
               }
+              const candidateRx = `ws-rev:a2c:${nid}`;
+              const candidateTx = `ws-rev:c2a:${nid}`;
+              const candidateCh = `ws-rev:${nid}`;
               if (!sec) {
+                // Pre-verify AUTH_INIT MAC before resolveEncrypt so unauthenticated
+                // callers cannot trigger encryptProvider or probe encryption config.
+                const skBytes = Buffer.from(sk, "utf8");
+                let macOk: boolean;
+                try {
+                  macOk = verifyRecordMac(buf, skBytes, candidateRx);
+                } finally {
+                  skBytes.fill(0);
+                }
+                if (!macOk) {
+                  closed = true;
+                  clearTimeout(hsTimer);
+                  ws.close(4401, "unauthorized");
+                  return;
+                }
                 let expectEncrypt: boolean;
                 try {
                   expectEncrypt = await hub.resolveEncrypt(nid);
@@ -1239,9 +1306,7 @@ export function attachToServer(
                     nodeId: nid,
                     error: err instanceof Error ? err.message : String(err),
                   });
-                  closed = true;
-                  clearTimeout(hsTimer);
-                  ws.close(1011, "internal error");
+                  closeWs("internal error", 1011);
                   return;
                 }
                 if (closed) return;
@@ -1258,9 +1323,6 @@ export function attachToServer(
                   return;
                 }
               }
-              const candidateRx = `ws-rev:a2c:${nid}`;
-              const candidateTx = `ws-rev:c2a:${nid}`;
-              const candidateCh = `ws-rev:${nid}`;
               const hsRes = sec.handleInit(sk, candidateRx, candidateTx, candidateCh, buf, {
                 expectedNodeId: nid,
                 activateIfIdle: false,

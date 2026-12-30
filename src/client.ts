@@ -202,26 +202,6 @@ export class DirectClient {
     return this.mux.pendingRpcs;
   }
 
-  private get streamTasks() {
-    return this.mux.streamTasks;
-  }
-
-  private get streamSenders() {
-    return this.mux.streamSenders;
-  }
-
-  private get streamReceivers() {
-    return this.mux.streamReceivers;
-  }
-
-  private get earlyFrames() {
-    return this.mux.earlyFrames;
-  }
-
-  private get earlyEvents() {
-    return this.mux.earlyEvents;
-  }
-
   constructor(url: string, token: string, options: DirectClientOptions = {}) {
     if (!token) {
       throw new OpsletError(ErrorCode.BAD_REQUEST, "authentication token is required");
@@ -892,10 +872,6 @@ export class DirectClient {
 
   private async dispatchFrame(frame: Frame): Promise<void> {
     await this.mux.dispatchFrame(frame);
-  }
-
-  private async flushEarly(streamId: number): Promise<void> {
-    await this.mux.flushEarly(streamId);
   }
 
   async rpc(

@@ -70,14 +70,6 @@ export interface FileTransferResult {
   resumeId?: string;
 }
 
-export function validateSha256Hex(value: string): string {
-  const s = value.trim().toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(s)) {
-    throw new OpsletError(ErrorCode.BAD_REQUEST, "invalid sha256: expected 64 hex chars");
-  }
-  return s;
-}
-
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
 export function normalizeChunkSize(

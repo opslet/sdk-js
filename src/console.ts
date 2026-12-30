@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 ZhangTianJie <ztj1993@gmail.com>
 
-import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 
 import {
@@ -48,10 +47,8 @@ import {
   normalizeChunkSize,
   type ProgressCallback,
   putFileViaStream,
-  type SlidingWindowSender,
   stageStreamToTemp,
   statLocalSource,
-  type StreamFileReceiver,
 } from "./xfer.js";
 
 import { HttpNonceCache } from "./sec.js";
@@ -308,26 +305,6 @@ export class NodeSession {
 
   get pendingRpcs(): Map<string, PendingRpc> {
     return this.mux.pendingRpcs;
-  }
-
-  get streamTasks(): Map<number, RemoteTask> {
-    return this.mux.streamTasks;
-  }
-
-  get streamSenders(): Map<number, SlidingWindowSender> {
-    return this.mux.streamSenders;
-  }
-
-  get streamReceivers(): Map<number, StreamFileReceiver> {
-    return this.mux.streamReceivers;
-  }
-
-  get earlyFrames(): Map<number, ReturnType<StreamMux["earlyFrames"]["get"]> extends infer T ? NonNullable<T> : never> {
-    return this.mux.earlyFrames;
-  }
-
-  get earlyEvents(): Map<number, Envelope[]> {
-    return this.mux.earlyEvents;
   }
 
   private deliverStagedEvent(env: Envelope): boolean {
@@ -2039,11 +2016,6 @@ export class ConsoleHub {
 
   private async dispatchFrame(s: NodeSession, frame: Parameters<StreamMux["dispatchFrame"]>[0]): Promise<void> {
     await s.mux.dispatchFrame(frame);
-  }
-
-  /** @internal */
-  async dispatchEvent(s: NodeSession, env: Envelope): Promise<void> {
-    await s.mux.dispatchEvent(env);
   }
 
   /** @internal */

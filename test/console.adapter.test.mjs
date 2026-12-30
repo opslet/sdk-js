@@ -382,8 +382,8 @@ test("timeout and early buffer cleanup leave zero leaked entries", async () => {
     assert.equal(sess.pendingRpcs.size, 0);
     assert.equal(sess.stagedByXfer.size, 0);
     assert.equal(sess.stagedByStream.size, 0);
-    assert.equal(sess.earlyFrames.size, 0);
-    assert.equal(sess.earlyEvents.size, 0);
+    assert.equal(sess.mux.earlyFrames.size, 0);
+    assert.equal(sess.mux.earlyEvents.size, 0);
 
     // 3. getFile timeout clears streamReceivers and deletes local .tmp
     const replyGetInit = (async () => {
@@ -412,9 +412,9 @@ test("timeout and early buffer cleanup leave zero leaked entries", async () => {
     );
     await replyGetInit;
     assert.deepEqual(await fsp.readdir(tmpDir), []);
-    assert.equal(sess.streamReceivers.size, 0);
-    assert.equal(sess.earlyFrames.size, 0);
-    assert.equal(sess.earlyEvents.size, 0);
+    assert.equal(sess.mux.streamReceivers.size, 0);
+    assert.equal(sess.mux.earlyFrames.size, 0);
+    assert.equal(sess.mux.earlyEvents.size, 0);
 
     // 4. Early buffers stay bounded (<= 64 stream keys) under flood
     for (let sid = 1; sid <= 200; sid += 1) {
@@ -426,17 +426,16 @@ test("timeout and early buffer cleanup leave zero leaked entries", async () => {
         seq: 0,
         payload: Buffer.from("x"),
       });
-      await hub["dispatchEvent"](
-        sess,
+      await sess.mux.dispatchEvent(
         makeEventEnvelope("exec.exit", { task_id: `t-${sid}`, stream_id: sid, exit_code: 0 }),
       );
     }
-    assert.ok(sess.earlyFrames.size <= 64);
-    assert.ok(sess.earlyEvents.size <= 64);
+    assert.ok(sess.mux.earlyFrames.size <= 64);
+    assert.ok(sess.mux.earlyEvents.size <= 64);
   } finally {
     await hub.close();
-    assert.equal(sess.earlyFrames.size, 0);
-    assert.equal(sess.earlyEvents.size, 0);
+    assert.equal(sess.mux.earlyFrames.size, 0);
+    assert.equal(sess.mux.earlyEvents.size, 0);
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -489,7 +488,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       assert.equal(wsSess.pendingMsgs.length, 1);
       assert.equal(wsSess.pendingMsgs[0].op, "file.abort");
       assert.equal(wsSess.pendingMsgs[0].data.resume_id, "res-put-fb-1");
-      assert.equal(wsSess.streamSenders.size, 0);
+      assert.equal(wsSess.mux.streamSenders.size, 0);
       assert.equal(wsSess.pendingRpcs.size, 0);
     }
 
@@ -554,7 +553,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       assert.equal(reg.session.pendingMsgs.length, 1);
       assert.equal(reg.session.pendingMsgs[0].op, "file.abort");
       assert.equal(reg.session.pendingMsgs[0].data.resume_id, "res-put-fb-2");
-      assert.equal(reg.session.streamSenders.size, 0);
+      assert.equal(reg.session.mux.streamSenders.size, 0);
     }
 
     // 3. WS -> reverse HTTP switch during getFile (stream transport) fails fast and cleans up .tmp
@@ -590,7 +589,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
                   payload: Buffer.from("partial-chunk-creates-tmp"),
                 }),
               );
-              const rcv = wsSess.streamReceivers.get(703);
+              const rcv = wsSess.mux.streamReceivers.get(703);
               if (rcv) {
                 await rcv["writeChain"];
               }
@@ -611,7 +610,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       assert.equal(getInitCount, 1);
       assert.equal(wsSess.transportType, "http");
       assert.equal(wsSess.pendingMsgs.filter((m) => m.op === "file.get.init").length, 0);
-      assert.equal(wsSess.streamReceivers.size, 0);
+      assert.equal(wsSess.mux.streamReceivers.size, 0);
       assert.deepEqual(await fsp.readdir(tmpDir), []);
     }
 
@@ -716,7 +715,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       assert.equal(res.size, payload.length);
       assert.equal(res.xferId, "x-http-only-2");
       assert.deepEqual(await fsp.readFile(dst), payload);
-      assert.equal(sess.streamReceivers.size, 0);
+      assert.equal(sess.mux.streamReceivers.size, 0);
     }
 
     // 5. Transient WS disconnect right after waitForNode resolves retries as INTERNAL_ERROR and recovers
@@ -816,7 +815,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       assert.equal(onlineCount, 2);
       assert.equal(putInitCount, 2);
       assert.equal(res.size, payload.length);
-      assert.equal(activeSess.streamSenders.size, 0);
+      assert.equal(activeSess.mux.streamSenders.size, 0);
     }
 
     // 6. Removed/replaced NodeSession fails fast with non-recoverable NOT_FOUND (both before and after waitForNode)
@@ -974,7 +973,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       }
       assert.equal(wsInitCount, 0);
       assert.equal(sess.transportType, "ws");
-      assert.equal(sess.streamReceivers.size, 0);
+      assert.equal(sess.mux.streamReceivers.size, 0);
     }
   } finally {
     await hub.close();
@@ -1263,7 +1262,7 @@ test("ConsoleHub WS superseding, transport switch, and removeNode close old WS a
     );
     assert.equal(await hub.ensureWsOnlineNotified(reg1.session, reg1.token), false);
     assert.equal(reg2.session.metadata.hostname, "host-2");
-    assert.equal(reg2.session.earlyFrames.size, 0);
+    assert.equal(reg2.session.mux.earlyFrames.size, 0);
 
     // Real WS2 reply still resolves the in-flight RPC cleanly
     assert.equal(
@@ -1714,7 +1713,7 @@ test("sys.hello nodeId rebind closes superseded prev session and token-omitted W
     );
     assert.equal(hub.getNode("ws-rebind-target").online, true);
     assert.equal(newReg.session.metadata.hostname, "new-host");
-    assert.equal(newReg.session.earlyFrames.size, 0);
+    assert.equal(newReg.session.mux.earlyFrames.size, 0);
 
     // 2. Legacy calls without token argument remain backward-compatible
     const legacyReg = await hub.registerWsConnection(

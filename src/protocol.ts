@@ -178,11 +178,19 @@ function validateFrameFields(
   if (ver !== PROTO_VER) {
     throw new ProtocolError(`unsupported frame version: ${ver}`);
   }
-  if ((flags & ~FLAG_MASK) !== 0) {
-    throw new ProtocolError(`unknown frame flags: 0x${flags.toString(16)}`);
+  if (!Number.isInteger(flags) || flags < 0 || flags > FLAG_MASK || (flags & ~FLAG_MASK) !== 0) {
+    const repr =
+      typeof flags === "number" && Number.isInteger(flags)
+        ? `0x${flags.toString(16)}`
+        : String(flags);
+    throw new ProtocolError(`unknown frame flags: ${repr}`);
   }
-  if (kind < StreamKind.STDOUT || kind > StreamKind.FILE_ACK) {
-    throw new ProtocolError(`invalid stream frame kind: 0x${kind.toString(16)}`);
+  if (!Number.isInteger(kind) || kind < StreamKind.STDOUT || kind > StreamKind.FILE_ACK) {
+    const repr =
+      typeof kind === "number" && Number.isInteger(kind)
+        ? `0x${kind.toString(16)}`
+        : String(kind);
+    throw new ProtocolError(`invalid stream frame kind: ${repr}`);
   }
   if (!Number.isInteger(streamId) || streamId <= 0 || streamId > 0xffffffff) {
     throw new ProtocolError(`invalid stream_id: ${streamId}`);
@@ -265,70 +273,159 @@ export function decodeFrameOne(input: Uint8Array): Frame {
   };
 }
 
+interface ParsedFrameHeader {
+  ver: number;
+  flags: number;
+  kind: StreamKind;
+  streamId: number;
+  seq: number;
+  len: number;
+}
+
+const EMPTY_BUF = Buffer.alloc(0);
+
 export class FrameDecoder {
-  private buf: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private headIdx = 0;
+  private headOffset = 0;
+  private bufferedBytes = 0;
+  private pendingHdr: ParsedFrameHeader | null = null;
+  private readonly hdrBuf: Buffer = Buffer.allocUnsafe(FRAME_HDR_SIZE);
 
   get pendingBytes(): number {
-    return this.buf.length;
+    return this.bufferedBytes;
   }
 
   reset(): void {
-    this.buf = Buffer.alloc(0);
+    this.chunks = [];
+    this.headIdx = 0;
+    this.headOffset = 0;
+    this.bufferedBytes = 0;
+    this.pendingHdr = null;
+  }
+
+  private peekHeader(dest: Buffer): void {
+    let remaining = FRAME_HDR_SIZE;
+    let destOffset = 0;
+    let idx = this.headIdx;
+    let off = this.headOffset;
+    while (remaining > 0) {
+      const cur = this.chunks[idx];
+      const avail = cur.length - off;
+      const take = remaining < avail ? remaining : avail;
+      cur.copy(dest, destOffset, off, off + take);
+      destOffset += take;
+      remaining -= take;
+      idx += 1;
+      off = 0;
+    }
+  }
+
+  private consumeBytes(count: number, dest: Buffer | null): void {
+    let remaining = count;
+    let destOffset = 0;
+    while (remaining > 0) {
+      const cur = this.chunks[this.headIdx];
+      const avail = cur.length - this.headOffset;
+      const take = remaining < avail ? remaining : avail;
+      if (dest !== null) {
+        cur.copy(dest, destOffset, this.headOffset, this.headOffset + take);
+        destOffset += take;
+      }
+      this.headOffset += take;
+      this.bufferedBytes -= take;
+      remaining -= take;
+      if (this.headOffset === cur.length) {
+        this.chunks[this.headIdx] = EMPTY_BUF;
+        this.headIdx += 1;
+        this.headOffset = 0;
+      }
+    }
+    if (this.bufferedBytes === 0) {
+      this.chunks = [];
+      this.headIdx = 0;
+      this.headOffset = 0;
+    } else if (this.headIdx >= 1024 && this.headIdx * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
+    }
   }
 
   feed(chunk: Uint8Array): Frame[] {
+    let pushedView: Buffer | null = null;
     if (chunk.byteLength > 0) {
-      const next = Buffer.isBuffer(chunk)
+      pushedView = Buffer.isBuffer(chunk)
         ? chunk
         : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      this.buf = this.buf.length === 0 ? Buffer.from(next) : Buffer.concat([this.buf, next]);
+      this.chunks.push(pushedView);
+      this.bufferedBytes += pushedView.length;
     }
 
     const frames: Frame[] = [];
-    let offset = 0;
-    const total = this.buf.length;
 
-    while (total - offset >= FRAME_HDR_SIZE) {
-      const magic = this.buf[offset];
-      if (magic !== FRAME_MAGIC) {
-        this.buf = Buffer.alloc(0);
-        throw new ProtocolError(`invalid frame magic: 0x${magic.toString(16)}`);
+    while (this.bufferedBytes >= FRAME_HDR_SIZE) {
+      if (this.pendingHdr === null) {
+        this.peekHeader(this.hdrBuf);
+        const magic = this.hdrBuf[0];
+        if (magic !== FRAME_MAGIC) {
+          this.reset();
+          throw new ProtocolError(`invalid frame magic: 0x${magic.toString(16)}`);
+        }
+        const verFlags = this.hdrBuf[1];
+        const ver = (verFlags >> 4) & 0x0f;
+        const flags = verFlags & 0x0f;
+        const kind = this.hdrBuf[2];
+        const streamId = this.hdrBuf.readUInt32BE(4);
+        const seq = this.hdrBuf.readUInt32BE(8);
+        const len = this.hdrBuf.readUInt32BE(12);
+
+        try {
+          validateFrameFields(ver, flags, kind, streamId, seq, len);
+        } catch (err) {
+          this.reset();
+          throw err;
+        }
+        this.pendingHdr = {
+          ver,
+          flags,
+          kind: kind as StreamKind,
+          streamId,
+          seq,
+          len,
+        };
       }
-      const verFlags = this.buf[offset + 1];
-      const ver = (verFlags >> 4) & 0x0f;
-      const flags = verFlags & 0x0f;
-      const kind = this.buf[offset + 2];
-      const streamId = this.buf.readUInt32BE(offset + 4);
-      const seq = this.buf.readUInt32BE(offset + 8);
-      const len = this.buf.readUInt32BE(offset + 12);
 
-      try {
-        validateFrameFields(ver, flags, kind, streamId, seq, len);
-      } catch (err) {
-        this.buf = Buffer.alloc(0);
-        throw err;
-      }
-
-      const frameEnd = offset + FRAME_HDR_SIZE + len;
-      if (frameEnd > total) {
+      const hdr = this.pendingHdr;
+      if (this.bufferedBytes < FRAME_HDR_SIZE + hdr.len) {
         break;
       }
 
-      const payload =
-        len > 0 ? Buffer.from(this.buf.subarray(offset + FRAME_HDR_SIZE, frameEnd)) : Buffer.alloc(0);
+      this.consumeBytes(FRAME_HDR_SIZE, null);
+      const payload = hdr.len > 0 ? Buffer.allocUnsafe(hdr.len) : Buffer.alloc(0);
+      if (hdr.len > 0) {
+        this.consumeBytes(hdr.len, payload);
+      }
+      this.pendingHdr = null;
       frames.push({
-        ver,
-        flags,
-        kind: kind as StreamKind,
-        streamId,
-        seq,
+        ver: hdr.ver,
+        flags: hdr.flags,
+        kind: hdr.kind,
+        streamId: hdr.streamId,
+        seq: hdr.seq,
         payload,
       });
-      offset = frameEnd;
     }
 
-    if (offset > 0) {
-      this.buf = offset === total ? Buffer.alloc(0) : Buffer.from(this.buf.subarray(offset));
+    if (pushedView !== null && this.bufferedBytes > 0) {
+      const lastIdx = this.chunks.length - 1;
+      if (this.chunks[lastIdx] === pushedView) {
+        if (lastIdx === this.headIdx && this.headOffset > 0) {
+          this.chunks[lastIdx] = Buffer.from(pushedView.subarray(this.headOffset));
+          this.headOffset = 0;
+        } else {
+          this.chunks[lastIdx] = Buffer.from(pushedView);
+        }
+      }
     }
 
     return frames;
@@ -372,9 +469,9 @@ export function validateEnvelope(env: unknown): Envelope {
   if (
     obj.ts !== undefined &&
     obj.ts !== null &&
-    (typeof obj.ts !== "number" || !Number.isInteger(obj.ts))
+    (typeof obj.ts !== "number" || !Number.isSafeInteger(obj.ts))
   ) {
-    throw new ProtocolError("envelope.ts must be an integer");
+    throw new ProtocolError("envelope.ts must be a safe integer");
   }
   if (
     obj.data !== undefined &&
@@ -386,6 +483,9 @@ export function validateEnvelope(env: unknown): Envelope {
   if (obj.err !== undefined && obj.err !== null) {
     if (obj.type !== "resp") {
       throw new ProtocolError("envelope.err is only allowed on type 'resp'");
+    }
+    if (obj.data !== undefined && obj.data !== null) {
+      throw new ProtocolError("envelope cannot contain both 'data' and 'err'");
     }
     if (typeof obj.err !== "object" || Array.isArray(obj.err)) {
       throw new ProtocolError("envelope.err must be a JSON object");
@@ -414,8 +514,15 @@ export function validateEnvelope(env: unknown): Envelope {
   };
 }
 
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export function parseEnvelope(raw: string | Uint8Array): Envelope {
-  const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+  let text: string;
+  try {
+    text = typeof raw === "string" ? raw : UTF8_DECODER.decode(raw);
+  } catch (err) {
+    throw new ProtocolError(`invalid UTF-8 in JSON envelope: ${(err as Error).message}`);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

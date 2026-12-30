@@ -222,6 +222,171 @@ test("JSON envelope codec and OpsletError mapping", () => {
     ProtocolError,
   );
   assert.throws(() => parseEnvelope('{"v":1,"id":"a","type":"req","op":"nodot"}'), ProtocolError);
+
+  // resp cannot carry both non-null data and err (parse and serialize)
+  assert.throws(
+    () =>
+      parseEnvelope(
+        '{"v":1,"id":"r1","type":"resp","op":"sys.ping","data":{},"err":{"code":4000,"msg":"bad"}}',
+      ),
+    ProtocolError,
+  );
+  assert.throws(
+    () =>
+      serializeEnvelope({
+        v: PROTO_VER,
+        id: "r1",
+        type: "resp",
+        op: "sys.ping",
+        data: {},
+        err: { code: ErrorCode.BAD_REQUEST, msg: "bad" },
+      }),
+    ProtocolError,
+  );
+  // null data with err, or data with null err, remain valid
+  const errWithNullData = parseEnvelope(
+    '{"v":1,"id":"r2","type":"resp","op":"sys.ping","data":null,"err":{"code":4000,"msg":"bad"}}',
+  );
+  assert.equal(errWithNullData.data, undefined);
+  assert.equal(errWithNullData.err?.code, ErrorCode.BAD_REQUEST);
+  const okWithNullErr = parseEnvelope(
+    '{"v":1,"id":"r3","type":"resp","op":"sys.ping","data":{"ok":true},"err":null}',
+  );
+  assert.deepEqual(okWithNullErr.data, { ok: true });
+  assert.equal(okWithNullErr.err, undefined);
+
+  // ts must be within JS safe integer range (null/undefined allowed)
+  const tsMax = parseEnvelope(
+    `{"v":1,"id":"t1","type":"req","op":"sys.ping","ts":${Number.MAX_SAFE_INTEGER}}`,
+  );
+  assert.equal(tsMax.ts, Number.MAX_SAFE_INTEGER);
+  const tsMin = parseEnvelope(
+    `{"v":1,"id":"t2","type":"req","op":"sys.ping","ts":${Number.MIN_SAFE_INTEGER}}`,
+  );
+  assert.equal(tsMin.ts, Number.MIN_SAFE_INTEGER);
+  const tsNull = parseEnvelope('{"v":1,"id":"t3","type":"req","op":"sys.ping","ts":null}');
+  assert.equal(tsNull.ts, undefined);
+  for (const badTs of [
+    Number.MAX_SAFE_INTEGER + 1,
+    Number.MIN_SAFE_INTEGER - 1,
+    1e20,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    assert.throws(
+      () =>
+        serializeEnvelope({
+          v: PROTO_VER,
+          id: "t-bad",
+          type: "req",
+          op: "sys.ping",
+          ts: badTs,
+        }),
+      ProtocolError,
+    );
+  }
+  assert.throws(
+    () => parseEnvelope('{"v":1,"id":"t-big","type":"req","op":"sys.ping","ts":9007199254740992}'),
+    ProtocolError,
+  );
+
+  // invalid UTF-8 bytes and UTF-8 BOM are rejected instead of silently replaced
+  const invalidUtf8 = Buffer.concat([
+    Buffer.from('{"v":1,"id":"u1","type":"req","op":"sys.ping","data":{"x":"', "utf8"),
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('"}}', "utf8"),
+  ]);
+  assert.throws(() => parseEnvelope(invalidUtf8), ProtocolError);
+  const bomJson = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from('{"v":1,"id":"u2","type":"req","op":"sys.ping"}', "utf8"),
+  ]);
+  assert.throws(() => parseEnvelope(bomJson), ProtocolError);
+});
+
+test("frame encoding rejects non-integer, negative, and bit-truncated flags/kind", () => {
+  for (const badFlags of [1.5, Number.NaN, Number.POSITIVE_INFINITY, -1, 0x100000001, -0x100000000, true, "1"]) {
+    assert.throws(
+      () =>
+        encodeFrame({
+          kind: StreamKind.STDOUT,
+          streamId: 1,
+          seq: 0,
+          flags: badFlags,
+        }),
+      ProtocolError,
+    );
+  }
+  for (const badKind of [1.5, Number.NaN, Number.POSITIVE_INFINITY, 0, 6, -1, true, "1"]) {
+    assert.throws(
+      () =>
+        encodeFrame({
+          kind: badKind,
+          streamId: 1,
+          seq: 0,
+        }),
+      ProtocolError,
+    );
+  }
+});
+
+test("FrameDecoder decodes 64 KiB frame byte-by-byte in linear time and detaches caller buffers", () => {
+  const payload = crypto.randomBytes(MAX_FRAME_PAYLOAD);
+  const wire = encodeFrame({
+    kind: StreamKind.FILE_CHUNK,
+    streamId: 42,
+    seq: 99,
+    flags: FLAG_EOF,
+    payload,
+  });
+
+  const dec = new FrameDecoder();
+  const out = [];
+  const reusableByte = Buffer.alloc(1);
+  for (let i = 0; i < wire.length; i += 1) {
+    reusableByte[0] = wire[i];
+    const got = dec.feed(reusableByte);
+    reusableByte[0] = 0xaa; // mutate caller buffer immediately after feed
+    if (got.length > 0) {
+      out.push(...got);
+    }
+  }
+  assert.equal(out.length, 1);
+  assert.equal(dec.pendingBytes, 0);
+  assert.equal(out[0].streamId, 42);
+  assert.equal(out[0].seq, 99);
+  assert.equal(out[0].flags, FLAG_EOF);
+  assert.deepEqual(out[0].payload, payload);
+
+  // Fail-fast on invalid header fed across fragments resets decoder cleanly
+  const badHdr = Buffer.alloc(16);
+  badHdr[0] = FRAME_MAGIC;
+  badHdr[1] = 0x18; // unknown flag bit
+  badHdr[2] = StreamKind.STDOUT;
+  badHdr.writeUInt32BE(1, 4);
+  badHdr.writeUInt32BE(0, 8);
+  badHdr.writeUInt32BE(1024, 12);
+  assert.deepEqual(dec.feed(badHdr.subarray(0, 10)), []);
+  assert.equal(dec.pendingBytes, 10);
+  assert.throws(() => dec.feed(badHdr.subarray(10, 16)), ProtocolError);
+  assert.equal(dec.pendingBytes, 0);
+
+  // Partial trailing bytes in a multi-frame chunk are detached from caller buffer
+  const f1 = encodeFrame({ kind: StreamKind.STDOUT, streamId: 7, seq: 0, payload: Buffer.from("ab") });
+  const f2 = encodeFrame({ kind: StreamKind.STDOUT, streamId: 7, seq: 1, payload: Buffer.from("cd") });
+  const combined = Buffer.concat([f1, f2]);
+  const firstPart = Buffer.from(combined.subarray(0, f1.length + 5));
+  const secondPart = Buffer.from(combined.subarray(f1.length + 5));
+  const firstFrames = dec.feed(firstPart);
+  firstPart.fill(0); // mutate caller buffer immediately after feed
+  assert.equal(firstFrames.length, 1);
+  assert.equal(Buffer.from(firstFrames[0].payload).toString("utf8"), "ab");
+  assert.equal(dec.pendingBytes, 5);
+  const secondFrames = dec.feed(secondPart);
+  assert.equal(secondFrames.length, 1);
+  assert.equal(Buffer.from(secondFrames[0].payload).toString("utf8"), "cd");
+  assert.equal(dec.pendingBytes, 0);
 });
 
 test("AtomicFileWriter commits atomically, supports rollback, and cleans up .tmp on abort", async () => {

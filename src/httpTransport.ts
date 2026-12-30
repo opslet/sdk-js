@@ -36,6 +36,7 @@ import {
   type FileTransferResult,
   type ProgressCallback,
   statLocalSource,
+  TRANSIENT_NET_ERROR_CODES,
 } from "./xfer.js";
 
 const HTTP_UPLOAD_SEG_BYTES = 16 * 1024 * 1024;
@@ -68,6 +69,24 @@ export function validateTaskId(taskId: unknown, op = "exec.log"): string {
     throw new OpsletError(ErrorCode.BAD_REQUEST, "invalid taskId", op);
   }
   return taskId;
+}
+
+function isRetryableHttpError(err: unknown): boolean {
+  if (err instanceof OpsletError) {
+    return (
+      err.code === ErrorCode.TIMEOUT ||
+      err.code === ErrorCode.CHECKSUM_MISMATCH ||
+      err.code === ErrorCode.INTERNAL_ERROR
+    );
+  }
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  const code = (err as NodeJS.ErrnoException).code;
+  if (typeof code === "string") {
+    return TRANSIENT_NET_ERROR_CODES.has(code) || code.startsWith("HPE_");
+  }
+  return false;
 }
 
 function getRespHeader(headers: http.IncomingHttpHeaders, name: string): string | undefined {
@@ -705,6 +724,10 @@ export class DirectHttpTransport {
         let settled = false;
         let responseStarted = false;
         let stopPump = false;
+        let pumpAborted = false;
+        let hasPumpErr = false;
+        let pumpErr: unknown;
+        let writtenBytes = 0;
         let reqErr: Error | undefined;
         let resRef: http.IncomingMessage | undefined;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -726,18 +749,30 @@ export class DirectHttpTransport {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
-          const abortedEarly = stopPump;
+          if (val.statusCode !== 200) {
+            pumpAborted = true;
+          }
           stopPump = true;
-          if (abortedEarly && !req.writableEnded && !req.destroyed) {
+          if (pumpAborted && !req.writableEnded && !req.destroyed) {
             req.destroy();
           }
-          void pumpPromise.finally(() => resolve(val));
+          void pumpPromise.finally(() => {
+            if (!req.writableEnded && !req.destroyed) {
+              req.destroy();
+            }
+            if (hasPumpErr) {
+              reject(pumpErr);
+              return;
+            }
+            resolve(val);
+          });
         };
         const finishReject = (err: Error) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
           stopPump = true;
+          pumpAborted = true;
           if (resRef && !resRef.destroyed) resRef.destroy();
           if (!req.destroyed) req.destroy();
           const finalErr =
@@ -761,6 +796,7 @@ export class DirectHttpTransport {
             resetIdle();
             if ((res.statusCode ?? 0) !== 200) {
               stopPump = true;
+              pumpAborted = true;
             }
             const chunks: Buffer[] = [];
             let totalResp = 0;
@@ -808,6 +844,7 @@ export class DirectHttpTransport {
         req.on("error", (err) => {
           reqErr = err;
           stopPump = true;
+          pumpAborted = true;
           if (!responseStarted) {
             finishReject(err);
           }
@@ -816,7 +853,7 @@ export class DirectHttpTransport {
         const waitDrain = (): Promise<void> =>
           new Promise<void>((resDrain, rejDrain) => {
             if (stopPump || req.destroyed) {
-              if (reqErr) rejDrain(reqErr);
+              if (reqErr && !responseStarted) rejDrain(reqErr);
               else resDrain();
               return;
             }
@@ -826,7 +863,8 @@ export class DirectHttpTransport {
             };
             const onErr = (err: Error) => {
               cleanup();
-              rejDrain(err);
+              if (!responseStarted) rejDrain(err);
+              else resDrain();
             };
             const onClose = () => {
               cleanup();
@@ -847,6 +885,7 @@ export class DirectHttpTransport {
           if (buf.length === 0 || stopPump || req.destroyed) return;
           resetIdle();
           const wireBuf = txCipher ? txCipher.process(buf) : buf;
+          writtenBytes += buf.length;
           const ok = req.write(wireBuf);
           if (!ok) {
             await waitDrain();
@@ -857,11 +896,26 @@ export class DirectHttpTransport {
         pumpPromise = (async () => {
           try {
             await writeBody(writeChunk, () => stopPump || req.destroyed);
-            if (!stopPump && !req.destroyed) {
+            if (!pumpAborted && writtenBytes === segLen && !req.destroyed && !req.writableEnded) {
               req.end();
+            } else if (!req.writableEnded && !req.destroyed) {
+              req.destroy();
             }
           } catch (err) {
-            if (!stopPump || !responseStarted) {
+            if (err === reqErr && responseStarted) {
+              if (!req.writableEnded && !req.destroyed) {
+                req.destroy();
+              }
+              return;
+            }
+            hasPumpErr = true;
+            pumpErr = err;
+            pumpAborted = true;
+            stopPump = true;
+            if (!req.destroyed) {
+              req.destroy();
+            }
+            if (!settled) {
               finishReject(err as Error);
             }
           }
@@ -1050,6 +1104,18 @@ export class DirectHttpTransport {
       }
     };
 
+    let nonRetryableSegErr = false;
+    let capturedNonRetryableErr: unknown;
+    const runNonRetryable = async <T>(fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (err) {
+        nonRetryableSegErr = true;
+        capturedNonRetryableErr = err;
+        throw err;
+      }
+    };
+
     const uploadSegWithRetry = async (
       segOffset: number,
       segLen: number,
@@ -1076,6 +1142,8 @@ export class DirectHttpTransport {
         if (this.closed || this.closeGen !== closeGen) {
           throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.put");
         }
+        nonRetryableSegErr = false;
+        capturedNonRetryableErr = undefined;
         let resp: { statusCode: number; parsed: Record<string, unknown>; rawText: string };
         try {
           resp = await this.putHttpSegment(
@@ -1094,18 +1162,16 @@ export class DirectHttpTransport {
               ? err
               : new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.put");
           }
-          if (
-            err instanceof OpsletError &&
-            err.code !== ErrorCode.TIMEOUT &&
-            err.code !== ErrorCode.CHECKSUM_MISMATCH &&
-            err.code !== ErrorCode.INTERNAL_ERROR
-          ) {
+          if (nonRetryableSegErr || !isRetryableHttpError(err)) {
             throw err;
           }
           if (attempt + 1 >= HTTP_SEG_MAX_RETRIES) {
             throw err;
           }
           continue;
+        }
+        if (nonRetryableSegErr) {
+          throw capturedNonRetryableErr;
         }
         if (resp.statusCode === 200 && !resp.parsed.err) {
           const rawNewOff = resp.parsed.offset;
@@ -1222,7 +1288,9 @@ export class DirectHttpTransport {
                   let rem = segLen;
                   let pos = curStart;
                   while (rem > 0) {
-                    const { bytesRead } = await fh.read(ioBuf, 0, Math.min(ioBuf.length, rem), pos);
+                    const { bytesRead } = await runNonRetryable(() =>
+                      fh.read(ioBuf, 0, Math.min(ioBuf.length, rem), pos),
+                    );
                     if (bytesRead <= 0) {
                       throw new OpsletError(
                         ErrorCode.CONFLICT,
@@ -1246,7 +1314,9 @@ export class DirectHttpTransport {
                 let p = curStart;
                 let sent = 0;
                 while (r > 0 && !isStopped()) {
-                  const { bytesRead } = await fh.read(ioBuf, 0, Math.min(ioBuf.length, r), p);
+                  const { bytesRead } = await runNonRetryable(() =>
+                    fh.read(ioBuf, 0, Math.min(ioBuf.length, r), p),
+                  );
                   if (bytesRead <= 0) {
                     throw new OpsletError(
                       ErrorCode.CONFLICT,
@@ -1259,7 +1329,9 @@ export class DirectHttpTransport {
                   r -= bytesRead;
                   sent += bytesRead;
                   if (opts.onProgress && !isStopped()) {
-                    await opts.onProgress(curStart + sent, expectedSize);
+                    await runNonRetryable(async () => {
+                      await opts.onProgress!(curStart + sent, expectedSize);
+                    });
                   }
                 }
               },
@@ -1315,7 +1387,9 @@ export class DirectHttpTransport {
                 const end = Math.min(p + 65536, slice.length);
                 await writeChunk(slice.subarray(p, end));
                 if (opts.onProgress && !isStopped()) {
-                  await opts.onProgress(curStart + end, expectedSize);
+                  await runNonRetryable(async () => {
+                    await opts.onProgress!(curStart + end, expectedSize);
+                  });
                 }
               }
             },
@@ -1353,7 +1427,9 @@ export class DirectHttpTransport {
                 const end = Math.min(p + 65536, buf.length);
                 await writeChunk(buf.subarray(p, end));
                 if (opts.onProgress && !isStopped()) {
-                  await opts.onProgress(curStart + end, totalSize);
+                  await runNonRetryable(async () => {
+                    await opts.onProgress!(curStart + end, totalSize);
+                  });
                 }
               }
             },
@@ -1442,6 +1518,7 @@ export class DirectHttpTransport {
       idleTimeoutMs: number;
       onProgress?: ProgressCallback;
       closeGen?: number;
+      nonRetryableState?: { value: boolean };
     },
   ): Promise<{
     status: number;
@@ -1485,6 +1562,7 @@ export class DirectHttpTransport {
       };
 
       let earlyResErr: Error | undefined;
+      let localOrCallbackErr = false;
       try {
         const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
           let headerSettled = false;
@@ -1749,10 +1827,20 @@ export class DirectHttpTransport {
             }
             bodyHash?.update(buf);
             const plainBuf = rxCipher ? rxCipher.process(buf) : buf;
-            await writer.write(plainBuf);
+            try {
+              await writer.write(plainBuf);
+            } catch (writeErr) {
+              localOrCallbackErr = true;
+              throw writeErr;
+            }
             received += buf.length;
             if (opts.onProgress) {
-              await opts.onProgress(opts.progressBase + received, opts.progressTotal ?? totalSize);
+              try {
+                await opts.onProgress(opts.progressBase + received, opts.progressTotal ?? totalSize);
+              } catch (cbErr) {
+                localOrCallbackErr = true;
+                throw cbErr;
+              }
             }
           }
         }
@@ -1794,6 +1882,12 @@ export class DirectHttpTransport {
       } catch (err) {
         resRef?.destroy();
         req?.destroy();
+        if (localOrCallbackErr) {
+          if (opts.nonRetryableState) {
+            opts.nonRetryableState.value = true;
+          }
+          throw err;
+        }
         if (timedOut) {
           throw new OpsletError(ErrorCode.TIMEOUT, "GET /v1/file timed out", "file.get");
         }
@@ -1877,6 +1971,7 @@ export class DirectHttpTransport {
               await writer.truncateAndSeek(offset);
             }
           }
+          const nonRetryableState = { value: false };
           try {
             got = await this.fetchHttpGetOnce(u, writer, {
               rangeHeader: rngHdr,
@@ -1888,6 +1983,7 @@ export class DirectHttpTransport {
               idleTimeoutMs,
               onProgress,
               closeGen,
+              nonRetryableState,
             });
             break;
           } catch (err) {
@@ -1899,10 +1995,9 @@ export class DirectHttpTransport {
             }
             if (
               attempt + 1 >= maxRangeAttempts ||
-              (err instanceof OpsletError &&
-                err.code !== ErrorCode.TIMEOUT &&
-                err.code !== ErrorCode.CHECKSUM_MISMATCH &&
-                err.code !== ErrorCode.INTERNAL_ERROR)
+              writer.isClosed ||
+              nonRetryableState.value ||
+              !isRetryableHttpError(err)
             ) {
               throw err;
             }

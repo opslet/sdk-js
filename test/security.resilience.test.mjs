@@ -17,6 +17,8 @@ import {
   ConsoleHub,
   DirectClient,
   ErrorCode,
+  FLAG_EOF,
+  FLAG_ERR,
   makeEventEnvelope,
   makeRespOkEnvelope,
   OpsletError,
@@ -33,6 +35,7 @@ import { buildNodeTlsOptions } from "../dist/tls.js";
 import { buildWsUrl } from "../dist/client.js";
 import { buildHttpBase } from "../dist/httpTransport.js";
 import { StagedFile } from "../dist/console.js";
+import { getFileViaStream, putFileViaStream } from "../dist/xfer.js";
 import { attachToServer } from "../dist/adapters/nodeHttp.js";
 import {
   MAX_CLOSED_STREAMS,

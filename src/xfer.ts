@@ -37,6 +37,32 @@ export const DEFAULT_STREAM_SEGMENT_SIZE = 4 * 1024 * 1024;
 export const DEFAULT_STREAM_WINDOW = 16;
 export const STREAM_ACK_DELAY_MS = 200;
 
+export const TRANSIENT_NET_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ENETDOWN",
+  "EHOSTDOWN",
+  "ENETRESET",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_FAIL",
+  "ESHUTDOWN",
+  "ERR_SOCKET_CLOSED",
+  "ERR_SOCKET_CONNECTION_TIMEOUT",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "ERR_STREAM_DESTROYED",
+  "ERR_STREAM_WRITE_AFTER_END",
+  "ERR_HTTP_SOCKET_ASSIGNED",
+  "ERR_SSL_UNEXPECTED_EOF_WHILE_READING",
+]);
+
+const nonRecoverableTransfers = new WeakSet<object>();
+
 export interface FileTransferResult {
   size: number;
   sha256?: string;
@@ -52,12 +78,122 @@ export function validateSha256Hex(value: string): string {
   return s;
 }
 
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
 export function normalizeChunkSize(
   rawChunkSize?: number,
   fallback = DEFAULT_STREAM_CHUNK_SIZE,
 ): number {
   const value = rawChunkSize ?? fallback;
   return Number.isFinite(value) ? Math.max(4096, Math.min(65536, Math.trunc(value))) : fallback;
+}
+
+function validateSegmentSize(
+  raw: number | undefined,
+  fallback = DEFAULT_STREAM_SEGMENT_SIZE,
+): number {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+    throw new OpsletError(
+      ErrorCode.BAD_REQUEST,
+      "invalid segmentSize: expected finite positive integer",
+    );
+  }
+  return Math.max(65536, raw);
+}
+
+function validateAckInterval(raw: number | undefined, fallback = 1): number {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+    throw new OpsletError(
+      ErrorCode.BAD_REQUEST,
+      "invalid ackInterval: expected finite positive integer",
+    );
+  }
+  return raw;
+}
+
+function validateStartOffset(raw: number | undefined): number {
+  if (raw === undefined) {
+    return 0;
+  }
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new OpsletError(
+      ErrorCode.BAD_REQUEST,
+      "invalid startOffset: expected non-negative integer",
+    );
+  }
+  return raw;
+}
+
+function validateXferId(raw: unknown, op: string): string {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new OpsletError(ErrorCode.BAD_REQUEST, `invalid xfer_id in ${op} reply`, op);
+  }
+  return raw;
+}
+
+function validateStreamId(raw: unknown, mux: StreamMux, op: string): number {
+  if (
+    typeof raw !== "number" ||
+    !Number.isSafeInteger(raw) ||
+    raw <= 0 ||
+    raw > 0xffffffff
+  ) {
+    throw new OpsletError(ErrorCode.BAD_REQUEST, `invalid stream_id in ${op} reply`, op);
+  }
+  if (mux.hasStreamConsumer(raw)) {
+    throw new OpsletError(ErrorCode.CONFLICT, `duplicate stream_id: ${raw}`, op);
+  }
+  return raw;
+}
+
+function parsePositiveIntField(
+  raw: unknown,
+  name: string,
+  fallback: number,
+  op: string,
+): number {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+    throw new OpsletError(ErrorCode.BAD_REQUEST, `invalid ${name} in ${op} reply`, op);
+  }
+  return raw;
+}
+
+function parseNonNegativeIntField(
+  raw: unknown,
+  name: string,
+  fallback: number,
+  op: string,
+): number {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new OpsletError(ErrorCode.BAD_REQUEST, `invalid ${name} in ${op} reply`, op);
+  }
+  return raw;
+}
+
+function parseOptionalNonNegativeIntField(
+  raw: unknown,
+  name: string,
+  op: string,
+): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new OpsletError(ErrorCode.BAD_REQUEST, `invalid ${name} in ${op} reply`, op);
+  }
+  return raw;
 }
 
 export async function statLocalSource(
@@ -169,6 +305,10 @@ export class AtomicFileWriter {
 
   get isSeekable(): boolean {
     return Boolean(this.finalPath);
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
   }
 
   static async create(target: FileTarget): Promise<AtomicFileWriter> {
@@ -395,9 +535,9 @@ export class SlidingWindowSender {
     this.streamId = streamId;
     this.xferId = xferId;
     this.chunkSize = normalizeChunkSize(chunkSize, DEFAULT_STREAM_CHUNK_SIZE);
-    this.segmentSize = Math.max(65536, opts?.segmentSize ?? DEFAULT_STREAM_SEGMENT_SIZE);
+    this.segmentSize = validateSegmentSize(opts?.segmentSize, DEFAULT_STREAM_SEGMENT_SIZE);
     this.window = Number.isFinite(window) ? Math.max(1, Math.trunc(window)) : DEFAULT_STREAM_WINDOW;
-    this.startOffset = Math.max(0, opts?.startOffset ?? 0);
+    this.startOffset = validateStartOffset(opts?.startOffset);
     this.confirmedOffset = this.startOffset;
     this.lastAckedSegIdx = Math.floor(this.startOffset / this.segmentSize) - 1;
     this.ackTimeoutMs = ackTimeoutMs;
@@ -518,6 +658,15 @@ export class SlidingWindowSender {
     onProgress?: ProgressCallback,
     sourceMeta?: { size?: number; mtimeMs?: number },
   ): Promise<FileTransferResult> {
+    nonRecoverableTransfers.delete(this);
+    const runLocalIo = async <T>(fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (err) {
+        nonRecoverableTransfers.add(this);
+        throw err;
+      }
+    };
     let sentBytes = this.startOffset;
     let segIdx = Math.floor(this.startOffset / this.segmentSize);
     let segStart = this.startOffset;
@@ -559,13 +708,22 @@ export class SlidingWindowSender {
         }
       }
       if (onProgress && (chunk.byteLength > 0 || isEof)) {
-        await onProgress(sentBytes, totalSize);
+        await runLocalIo(async () => {
+          await onProgress(sentBytes, totalSize);
+        });
       }
     };
 
     if (source instanceof Uint8Array) {
       const len = source.byteLength;
       totalSize = totalSize ?? len;
+      if (this.startOffset > len) {
+        throw new OpsletError(
+          ErrorCode.BAD_REQUEST,
+          `resume offset ${this.startOffset} exceeds source size ${len}`,
+          "file.put",
+        );
+      }
       if (len === 0 || this.startOffset >= len) {
         await emitChunk(Buffer.alloc(0), true);
       } else {
@@ -579,11 +737,18 @@ export class SlidingWindowSender {
         }
       }
     } else if (typeof source === "string") {
-      const fh = await fsp.open(source, "r");
+      const fh = await runLocalIo(() => fsp.open(source, "r"));
       try {
-        const st0 = await fh.stat();
+        const st0 = await runLocalIo(() => fh.stat());
         const fileLen = sourceMeta?.size ?? totalSize ?? st0.size;
         totalSize = fileLen;
+        if (this.startOffset > fileLen) {
+          throw new OpsletError(
+            ErrorCode.BAD_REQUEST,
+            `resume offset ${this.startOffset} exceeds source size ${fileLen}`,
+            "file.put",
+          );
+        }
         if (fileLen === 0 || this.startOffset >= fileLen) {
           if (
             st0.size !== fileLen ||
@@ -602,7 +767,7 @@ export class SlidingWindowSender {
           while (filePos < fileLen) {
             const segRem = this.segmentSize - segBytes;
             const want = Math.min(this.chunkSize, segRem, fileLen - filePos);
-            const { bytesRead } = await fh.read(ioBuf, 0, want, filePos);
+            const { bytesRead } = await runLocalIo(() => fh.read(ioBuf, 0, want, filePos));
             if (bytesRead <= 0) {
               throw new OpsletError(
                 ErrorCode.CONFLICT,
@@ -613,7 +778,7 @@ export class SlidingWindowSender {
             filePos += bytesRead;
             const isEof = filePos >= fileLen;
             if (isEof) {
-              const stEnd = await fh.stat();
+              const stEnd = await runLocalIo(() => fh.stat());
               if (
                 stEnd.size !== fileLen ||
                 (sourceMeta?.mtimeMs && Math.trunc(stEnd.mtimeMs) !== sourceMeta.mtimeMs)
@@ -632,6 +797,13 @@ export class SlidingWindowSender {
         await fh.close();
       }
     } else {
+      if (this.startOffset > 0) {
+        throw new OpsletError(
+          ErrorCode.BAD_REQUEST,
+          `cannot resume non-seekable upload source at offset ${this.startOffset}`,
+          "file.put",
+        );
+      }
       let pending = Buffer.alloc(0);
       let emittedAny = false;
       for await (const rawChunk of source) {
@@ -689,10 +861,21 @@ export class SlidingWindowSender {
       );
     });
 
-    if (typeof doneData.size === "number" && doneData.size !== sentBytes) {
+    const remoteSize = doneData.size;
+    if (
+      typeof remoteSize !== "number" ||
+      !Number.isSafeInteger(remoteSize) ||
+      remoteSize < 0
+    ) {
+      throw new OpsletError(
+        ErrorCode.BAD_REQUEST,
+        "invalid or missing size in file.done event",
+      );
+    }
+    if (remoteSize !== sentBytes) {
       throw new OpsletError(
         ErrorCode.CHECKSUM_MISMATCH,
-        `remote size mismatch: expected ${sentBytes}, got ${doneData.size}`,
+        `remote size mismatch: expected ${sentBytes}, got ${remoteSize}`,
       );
     }
 
@@ -743,7 +926,7 @@ export class StreamFileReceiver {
   public remoteDone = false;
   public remoteAborted = false;
   private finishResolve!: (res: FileTransferResult) => void;
-  private finishReject!: (err: Error) => void;
+  private finishReject!: (err: unknown) => void;
   private readonly finishPromise: Promise<FileTransferResult>;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private abortingErr?: OpsletError;
@@ -771,9 +954,9 @@ export class StreamFileReceiver {
     this.xferId = opts.xferId;
     this.expectedSize = opts.expectedSize;
     this.expectedMtimeMs = opts.expectedMtimeMs;
-    this.segmentSize = Math.max(65536, opts.segmentSize ?? DEFAULT_STREAM_SEGMENT_SIZE);
-    this.ackInterval = Math.max(1, opts.ackInterval ?? 1);
-    const startOff = Math.max(0, opts.startOffset ?? 0);
+    this.segmentSize = validateSegmentSize(opts.segmentSize, DEFAULT_STREAM_SEGMENT_SIZE);
+    this.ackInterval = validateAckInterval(opts.ackInterval, 1);
+    const startOff = validateStartOffset(opts.startOffset);
     this.confirmedOffset = startOff;
     const initSeg = Math.floor(startOff / this.segmentSize);
     this.segIdx = initSeg;
@@ -875,7 +1058,7 @@ export class StreamFileReceiver {
     });
   }
 
-  private async failLocked(err: OpsletError): Promise<void> {
+  private async failLocked(err: unknown): Promise<void> {
     if (this.finished) {
       return;
     }
@@ -1008,11 +1191,8 @@ export class StreamFileReceiver {
       this.finished = true;
       this.finishResolve(res);
     } catch (err) {
-      const oerr =
-        err instanceof OpsletError
-          ? err
-          : new OpsletError(ErrorCode.INTERNAL_ERROR, (err as Error).message);
-      await this.failLocked(oerr);
+      nonRecoverableTransfers.add(this);
+      await this.failLocked(err);
     }
   }
 
@@ -1025,12 +1205,53 @@ export class StreamFileReceiver {
         }
         this.resetIdleTimer();
 
+        if (frame.kind !== StreamKind.FILE_CHUNK) {
+          if (this.sendAck) {
+            try {
+              await this.sendAck({
+                kind: StreamKind.FILE_ACK,
+                streamId: this.streamId,
+                seq: frame.seq,
+                flags: FLAG_ERR,
+              });
+            } catch {
+              // ignore
+            }
+          }
+          await this.failLocked(
+            new OpsletError(
+              ErrorCode.BAD_REQUEST,
+              `unexpected frame kind: expected FILE_CHUNK, got ${frame.kind}`,
+            ),
+          );
+          return;
+        }
+
         if ((frame.flags & FLAG_ERR) !== 0) {
           const msg =
             frame.payload.byteLength > 0
               ? Buffer.from(frame.payload).toString("utf8")
               : "stream error";
           await this.failLocked(new OpsletError(ErrorCode.INTERNAL_ERROR, msg));
+          return;
+        }
+
+        if (this.eofReceived) {
+          if (this.sendAck) {
+            try {
+              await this.sendAck({
+                kind: StreamKind.FILE_ACK,
+                streamId: this.streamId,
+                seq: frame.seq,
+                flags: FLAG_ERR,
+              });
+            } catch {
+              // ignore
+            }
+          }
+          await this.failLocked(
+            new OpsletError(ErrorCode.BAD_REQUEST, "chunk received after EOF"),
+          );
           return;
         }
 
@@ -1083,9 +1304,8 @@ export class StreamFileReceiver {
             this.segBytesReceived += frame.payload.byteLength;
           }
         } catch (err) {
-          await this.failLocked(
-            new OpsletError(ErrorCode.INTERNAL_ERROR, `disk write error: ${(err as Error).message}`),
-          );
+          nonRecoverableTransfers.add(this);
+          await this.failLocked(err);
           return;
         }
 
@@ -1098,14 +1318,8 @@ export class StreamFileReceiver {
           try {
             await this.onProgress(this.writer.bytesWritten, this.expectedSize);
           } catch (err) {
-            const oerr =
-              err instanceof OpsletError
-                ? err
-                : new OpsletError(
-                    ErrorCode.INTERNAL_ERROR,
-                    `onProgress error: ${(err as Error).message}`,
-                  );
-            await this.failLocked(oerr);
+            nonRecoverableTransfers.add(this);
+            await this.failLocked(err);
             return;
           }
         }
@@ -1195,12 +1409,43 @@ export class StreamFileReceiver {
           return;
         }
         this.resetIdleTimer();
-        const segIdx = typeof data.seg_idx === "number" ? data.seg_idx : -1;
-        const offset = typeof data.offset === "number" ? data.offset : -1;
-        const len = typeof data.len === "number" ? data.len : -1;
-        const sha256 = typeof data.sha256 === "string" ? data.sha256 : "";
-        const eof = Boolean(data.eof);
-        if (segIdx < 0 || offset < 0 || len < 0 || sha256.length !== 64) {
+        const rawSegIdx = data.seg_idx;
+        const rawOffset = data.offset;
+        const rawLen = data.len;
+        const rawSha = data.sha256;
+        const rawEof = data.eof;
+        if (
+          typeof rawSegIdx !== "number" ||
+          !Number.isSafeInteger(rawSegIdx) ||
+          rawSegIdx < 0 ||
+          typeof rawOffset !== "number" ||
+          !Number.isSafeInteger(rawOffset) ||
+          rawOffset < 0 ||
+          typeof rawLen !== "number" ||
+          !Number.isSafeInteger(rawLen) ||
+          rawLen < 0 ||
+          typeof rawSha !== "string" ||
+          !SHA256_HEX_RE.test(rawSha) ||
+          (rawEof !== undefined && typeof rawEof !== "boolean")
+        ) {
+          await this.failLocked(
+            new OpsletError(ErrorCode.BAD_REQUEST, "malformed file.seg.hash event"),
+          );
+          return;
+        }
+        const segIdx = rawSegIdx;
+        const offset = rawOffset;
+        const len = rawLen;
+        const sha256 = rawSha;
+        const eof = rawEof ?? false;
+        if (
+          len > this.segmentSize ||
+          (this.expectedSize !== undefined &&
+            (offset > this.expectedSize || len > this.expectedSize - offset))
+        ) {
+          await this.failLocked(
+            new OpsletError(ErrorCode.BAD_REQUEST, "malformed file.seg.hash event"),
+          );
           return;
         }
         if (segIdx < this.segIdx) {
@@ -1268,6 +1513,24 @@ export interface StreamPutContext {
   ensureConnected?: () => Promise<void>;
 }
 
+function isTransientStreamTransportError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  const code = (err as NodeJS.ErrnoException).code;
+  if (typeof code === "string") {
+    return TRANSIENT_NET_ERROR_CODES.has(code);
+  }
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes("websocket is not open") ||
+    msg.includes("opening handshake has timed out") ||
+    msg.includes("ws handshake failed") ||
+    msg.includes("socket hang up") ||
+    msg.includes("connection closed")
+  );
+}
+
 function isRecoverableStreamError(err: unknown): boolean {
   if (err instanceof OpsletError) {
     if (
@@ -1278,12 +1541,20 @@ function isRecoverableStreamError(err: unknown): boolean {
       return true;
     }
     if (err.code === ErrorCode.BAD_REQUEST) {
+      if (err.op === "file.put.init" || err.op === "file.get.init") {
+        return false;
+      }
       const lower = err.msg.toLowerCase();
-      return lower.includes("out-of-order") || lower.includes("segment");
+      return (
+        lower.includes("out-of-order") ||
+        lower.includes("crosses segment boundary") ||
+        lower.includes("too many unverified") ||
+        lower.includes("too many pending segment")
+      );
     }
     return false;
   }
-  return true;
+  return isTransientStreamTransportError(err);
 }
 
 const STREAM_MAX_CONSECUTIVE_FAILS = 10;
@@ -1304,9 +1575,11 @@ export async function putFileViaStream(
   ctx: StreamPutContext,
 ): Promise<FileTransferResult> {
   const { totalSize, mtimeMs } = await statLocalSource(localSrc);
+  const reqSegmentSize = validateSegmentSize(opts.segmentSize, DEFAULT_STREAM_SEGMENT_SIZE);
   const seekable = typeof localSrc === "string" || localSrc instanceof Uint8Array;
   const maxConsecFails = seekable ? STREAM_MAX_CONSECUTIVE_FAILS : 1;
   let resumeId = opts.resumeId;
+  let negotiatedSegmentSize: number | undefined;
   let consecutiveFailures = 0;
   let bestConfirmed = 0;
   let lastErr: unknown;
@@ -1334,7 +1607,7 @@ export async function putFileViaStream(
     const initReq: Record<string, unknown> = {
       path: remotePath,
       chunk_size: opts.chunkSize,
-      segment_size: opts.segmentSize ?? DEFAULT_STREAM_SEGMENT_SIZE,
+      segment_size: negotiatedSegmentSize ?? reqSegmentSize,
       window: opts.window ?? DEFAULT_STREAM_WINDOW,
       overwrite: opts.overwrite,
     };
@@ -1348,22 +1621,75 @@ export async function putFileViaStream(
       await ctx.rpc("file.put.init", initReq, {
         timeoutMs: opts.ackTimeoutMs,
         onReply: (data) => {
-          const sid = Number(data.stream_id);
+          const xferId = validateXferId(data.xfer_id, "file.put.init");
+          const sid = validateStreamId(data.stream_id, ctx.mux, "file.put.init");
+          const respChunkSize = parsePositiveIntField(
+            data.chunk_size,
+            "chunk_size",
+            opts.chunkSize,
+            "file.put.init",
+          );
+          const respWindow = parsePositiveIntField(
+            data.window,
+            "window",
+            opts.window ?? DEFAULT_STREAM_WINDOW,
+            "file.put.init",
+          );
+          const rawSegSize = parsePositiveIntField(
+            data.segment_size,
+            "segment_size",
+            negotiatedSegmentSize ?? reqSegmentSize,
+            "file.put.init",
+          );
+          const effectiveSegmentSize = Math.max(65536, rawSegSize);
+          if (
+            negotiatedSegmentSize !== undefined &&
+            effectiveSegmentSize !== negotiatedSegmentSize
+          ) {
+            throw new OpsletError(
+              ErrorCode.CONFLICT,
+              `segment_size changed during resume: expected ${negotiatedSegmentSize}, got ${effectiveSegmentSize}`,
+              "file.put.init",
+            );
+          }
+          const startOff = parseNonNegativeIntField(data.offset, "offset", 0, "file.put.init");
+          if (!seekable && startOff > 0) {
+            throw new OpsletError(
+              ErrorCode.BAD_REQUEST,
+              `cannot resume non-seekable upload source at offset ${startOff}`,
+              "file.put.init",
+            );
+          }
+          if (totalSize !== undefined && startOff > totalSize) {
+            throw new OpsletError(
+              ErrorCode.BAD_REQUEST,
+              `resume offset ${startOff} exceeds source size ${totalSize}`,
+              "file.put.init",
+            );
+          }
+          if (
+            startOff > 0 &&
+            (totalSize === undefined || startOff < totalSize) &&
+            startOff % effectiveSegmentSize !== 0
+          ) {
+            throw new OpsletError(
+              ErrorCode.BAD_REQUEST,
+              `resume offset ${startOff} is not aligned to segment_size ${effectiveSegmentSize}`,
+              "file.put.init",
+            );
+          }
           if (typeof data.resume_id === "string" && data.resume_id.length > 0) {
             resumeId = data.resume_id;
           }
-          const startOff = typeof data.offset === "number" ? data.offset : 0;
+          negotiatedSegmentSize = effectiveSegmentSize;
           sender = new SlidingWindowSender(
             sid,
-            String(data.xfer_id),
-            typeof data.chunk_size === "number" ? data.chunk_size : opts.chunkSize,
-            typeof data.window === "number" ? data.window : (opts.window ?? DEFAULT_STREAM_WINDOW),
+            xferId,
+            respChunkSize,
+            respWindow,
             opts.ackTimeoutMs,
             {
-              segmentSize:
-                typeof data.segment_size === "number"
-                  ? data.segment_size
-                  : (opts.segmentSize ?? DEFAULT_STREAM_SEGMENT_SIZE),
+              segmentSize: effectiveSegmentSize,
               startOffset: startOff,
               sendEvent: ctx.sendEvent,
             },
@@ -1390,6 +1716,7 @@ export async function putFileViaStream(
       const canRetry =
         seekable &&
         Boolean(resumeId) &&
+        !(sender && nonRecoverableTransfers.has(sender)) &&
         consecutiveFailures < curMaxFails &&
         isRecoverableStreamError(err) &&
         !(err instanceof OpsletError && err.code === ErrorCode.CONFLICT);
@@ -1435,11 +1762,13 @@ export async function getFileViaStream(
   },
   ctx: StreamGetContext,
 ): Promise<FileTransferResult> {
+  const reqSegmentSize = validateSegmentSize(opts.segmentSize, DEFAULT_STREAM_SEGMENT_SIZE);
   const writer = AtomicFileWriter.deferred(localDst);
   const maxConsecFails = writer.isSeekable ? STREAM_MAX_CONSECUTIVE_FAILS : 1;
   let confirmedOffset = 0;
   let expectedSize: number | undefined;
   let expectedMtimeMs: number | undefined;
+  let negotiatedSegmentSize: number | undefined;
   let consecutiveFailures = 0;
   let lastErr: unknown;
 
@@ -1468,13 +1797,14 @@ export async function getFileViaStream(
       if (confirmedOffset === 0) {
         expectedSize = undefined;
         expectedMtimeMs = undefined;
+        negotiatedSegmentSize = undefined;
       }
 
       const initReq: Record<string, unknown> = {
         path: remotePath,
         offset: confirmedOffset,
         chunk_size: opts.chunkSize,
-        segment_size: opts.segmentSize ?? DEFAULT_STREAM_SEGMENT_SIZE,
+        segment_size: negotiatedSegmentSize ?? reqSegmentSize,
         window: opts.window ?? DEFAULT_STREAM_WINDOW,
       };
       if (confirmedOffset > 0 && expectedSize !== undefined) {
@@ -1489,8 +1819,14 @@ export async function getFileViaStream(
         await ctx.rpc("file.get.init", initReq, {
           timeoutMs: opts.idleTimeoutMs,
           onReply: (data) => {
-            const sid = Number(data.stream_id);
-            const respOffset = typeof data.offset === "number" ? data.offset : confirmedOffset;
+            const xferId = validateXferId(data.xfer_id, "file.get.init");
+            const sid = validateStreamId(data.stream_id, ctx.mux, "file.get.init");
+            const respOffset = parseNonNegativeIntField(
+              data.offset,
+              "offset",
+              confirmedOffset,
+              "file.get.init",
+            );
             if (respOffset !== confirmedOffset) {
               throw new OpsletError(
                 ErrorCode.BAD_REQUEST,
@@ -1498,22 +1834,61 @@ export async function getFileViaStream(
                 "file.get.init",
               );
             }
-            if (typeof data.size === "number") {
-              if (confirmedOffset > 0 && expectedSize !== undefined && data.size !== expectedSize) {
+            const rawSegSize = parsePositiveIntField(
+              data.segment_size,
+              "segment_size",
+              negotiatedSegmentSize ?? reqSegmentSize,
+              "file.get.init",
+            );
+            const effectiveSegmentSize = Math.max(65536, rawSegSize);
+            if (
+              confirmedOffset > 0 &&
+              negotiatedSegmentSize !== undefined &&
+              effectiveSegmentSize !== negotiatedSegmentSize
+            ) {
+              throw new OpsletError(
+                ErrorCode.CONFLICT,
+                `segment_size changed before resume: expected ${negotiatedSegmentSize}, got ${effectiveSegmentSize}`,
+                "file.get.init",
+              );
+            }
+            const ackInterval = parsePositiveIntField(
+              data.ack_interval,
+              "ack_interval",
+              1,
+              "file.get.init",
+            );
+            const respSize = parseOptionalNonNegativeIntField(data.size, "size", "file.get.init");
+            let nextExpectedSize = expectedSize;
+            if (respSize !== undefined) {
+              if (confirmedOffset > 0 && expectedSize !== undefined && respSize !== expectedSize) {
                 throw new OpsletError(
                   ErrorCode.CONFLICT,
                   "remote file size changed before resume",
                   "file.get.init",
                 );
               }
-              expectedSize = data.size;
+              if (respOffset > respSize) {
+                throw new OpsletError(
+                  ErrorCode.BAD_REQUEST,
+                  `resume offset ${respOffset} exceeds remote file size ${respSize}`,
+                  "file.get.init",
+                );
+              }
+              nextExpectedSize = respSize;
             }
-            if (typeof data.mtime_ms === "number") {
+            const respMtime = parseOptionalNonNegativeIntField(
+              data.mtime_ms,
+              "mtime_ms",
+              "file.get.init",
+            );
+            let nextExpectedMtimeMs = expectedMtimeMs;
+            if (respMtime !== undefined) {
               if (
                 confirmedOffset > 0 &&
                 expectedMtimeMs !== undefined &&
                 expectedMtimeMs > 0 &&
-                data.mtime_ms !== expectedMtimeMs
+                respMtime !== expectedMtimeMs
               ) {
                 throw new OpsletError(
                   ErrorCode.CONFLICT,
@@ -1521,20 +1896,20 @@ export async function getFileViaStream(
                   "file.get.init",
                 );
               }
-              expectedMtimeMs = data.mtime_ms;
+              nextExpectedMtimeMs = respMtime;
             }
+            expectedSize = nextExpectedSize;
+            expectedMtimeMs = nextExpectedMtimeMs;
+            negotiatedSegmentSize = effectiveSegmentSize;
             confirmedOffset = respOffset;
             receiver = StreamFileReceiver.fromWriter(writer, {
               streamId: sid,
-              xferId: String(data.xfer_id),
+              xferId,
               expectedSize,
               expectedMtimeMs,
               startOffset: respOffset,
-              segmentSize:
-                typeof data.segment_size === "number"
-                  ? data.segment_size
-                  : (opts.segmentSize ?? DEFAULT_STREAM_SEGMENT_SIZE),
-              ackInterval: typeof data.ack_interval === "number" ? data.ack_interval : 1,
+              segmentSize: effectiveSegmentSize,
+              ackInterval,
               sendAck: ctx.sendAck,
               sendEvent: ctx.sendEvent,
               onProgress: opts.onProgress,
@@ -1567,6 +1942,8 @@ export async function getFileViaStream(
         const curMaxFails = writer.isSeekable ? (confirmedOffset > 0 ? maxConsecFails : Math.min(3, maxConsecFails)) : 1;
         const canRetry =
           writer.isSeekable &&
+          !writer.isClosed &&
+          !(receiver && nonRecoverableTransfers.has(receiver)) &&
           consecutiveFailures < curMaxFails &&
           isRecoverableStreamError(err) &&
           !(err instanceof OpsletError && err.code === ErrorCode.CONFLICT);

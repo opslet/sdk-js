@@ -4,7 +4,7 @@
 import type http from "node:http";
 import WebSocket, { type RawData } from "ws";
 
-import { DirectHttpTransport } from "./httpTransport.js";
+import { DirectHttpTransport, validateTaskId } from "./httpTransport.js";
 import { logDebug, logWarn, type OpsletLogger } from "./logger.js";
 import { type PendingRpc, StreamMux } from "./mux.js";
 import {
@@ -156,7 +156,7 @@ export interface DirectClientOptions {
   encrypt?: boolean;
 }
 
-function buildWsUrl(baseUrl: string): string {
+export function buildWsUrl(baseUrl: string): string {
   const u = new URL(baseUrl);
   if (u.protocol === "http:") u.protocol = "ws:";
   else if (u.protocol === "https:") u.protocol = "wss:";
@@ -165,6 +165,7 @@ function buildWsUrl(baseUrl: string): string {
   }
   const p = u.pathname.replace(/\/+$/, "");
   u.pathname = p.endsWith("/v1/ws") ? p : `${p}/v1/ws`;
+  u.hash = "";
   return u.toString();
 }
 
@@ -950,15 +951,13 @@ export class DirectClient {
   }
 
   async execLog(taskId: string, options: ExecLogOptions = {}): Promise<Record<string, unknown>> {
-    if (!taskId) {
-      throw new OpsletError(ErrorCode.BAD_REQUEST, "taskId is required", "exec.log");
-    }
+    const validTaskId = validateTaskId(taskId, "exec.log");
     const { offset, limit } = normalizeExecLogOptions(options);
     await this.connect();
     if (this.activeTransportMode === "http") {
-      return this.httpTransport.fetchLog(taskId, offset, limit);
+      return this.httpTransport.fetchLog(validTaskId, offset, limit);
     }
-    return this.rpc("exec.log", { task_id: taskId, offset, limit });
+    return this.rpc("exec.log", { task_id: validTaskId, offset, limit });
   }
 
   async exec(cmdOrOpts: string | ExecOptions): Promise<ExecResult> {
@@ -1016,8 +1015,9 @@ export class DirectClient {
     if (this.activeTransportMode === "http") {
       const payload = buildExecRunPayload(opts, true, false);
       const data = await this.rpc("exec.run", payload);
+      const taskId = validateTaskId(data.task_id, "exec.run");
       const task = new RemoteTask({
-        taskId: String(data.task_id),
+        taskId,
         streamId: Number(data.stream_id),
         rpcFn: (op, d) => this.rpc(op, d),
         onStdout: opts.onStdout,

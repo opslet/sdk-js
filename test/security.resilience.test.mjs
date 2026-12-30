@@ -29,6 +29,9 @@ import {
   StreamFileReceiver,
   StreamKind,
 } from "../dist/index.js";
+import { buildNodeTlsOptions } from "../dist/tls.js";
+import { buildWsUrl } from "../dist/client.js";
+import { buildHttpBase } from "../dist/httpTransport.js";
 import { StagedFile } from "../dist/console.js";
 import { attachToServer } from "../dist/adapters/nodeHttp.js";
 import {

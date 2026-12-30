@@ -6,7 +6,14 @@ import fsp from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 
-import { ErrorCode, OpsletError, parseEnvelope, type Envelope } from "./protocol.js";
+import {
+  ErrorCode,
+  isValidId,
+  MAX_ID_LEN,
+  OpsletError,
+  parseEnvelope,
+  type Envelope,
+} from "./protocol.js";
 import {
   adjustedWallMs,
   buildHttpReqHeaders,
@@ -37,6 +44,31 @@ const HTTP_SEG_MAX_RETRIES = 3;
 
 const MAX_ERR_BODY_BYTES = 65536;
 const MAX_PUT_RESP_BODY_BYTES = 2 * 1024 * 1024;
+const SAFE_UPLOAD_ID_RE = /^[A-Za-z0-9_-]+$/;
+const SAFE_TASK_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+function validateUploadId(raw: unknown): string {
+  if (
+    typeof raw !== "string" ||
+    raw.length < 1 ||
+    raw.length > MAX_ID_LEN ||
+    raw === "init" ||
+    !SAFE_UPLOAD_ID_RE.test(raw)
+  ) {
+    throw new OpsletError(ErrorCode.BAD_REQUEST, "invalid upload_id from server", "file.put");
+  }
+  return raw;
+}
+
+export function validateTaskId(taskId: unknown, op = "exec.log"): string {
+  if (typeof taskId !== "string" || taskId.length === 0) {
+    throw new OpsletError(ErrorCode.BAD_REQUEST, "taskId is required", op);
+  }
+  if (!isValidId(taskId) || taskId === "." || taskId === ".." || !SAFE_TASK_ID_RE.test(taskId)) {
+    throw new OpsletError(ErrorCode.BAD_REQUEST, "invalid taskId", op);
+  }
+  return taskId;
+}
 
 function getRespHeader(headers: http.IncomingHttpHeaders, name: string): string | undefined {
   const v = headers[name.toLowerCase()];
@@ -57,6 +89,7 @@ export function buildHttpBase(baseUrl: string): string {
   }
   u.pathname = p || "/";
   u.search = "";
+  u.hash = "";
   return u.toString().replace(/\/+$/, "");
 }
 
@@ -73,6 +106,8 @@ export class DirectHttpTransport {
   private httpAgent?: http.Agent;
   private httpsAgent?: https.Agent;
   private clockOffsetMs = 0;
+  private closed = false;
+  private closeGen = 0;
 
   constructor(opts: {
     getToken: () => string;
@@ -88,6 +123,7 @@ export class DirectHttpTransport {
 
   setBaseUrl(baseUrl: string): void {
     this.httpBase = buildHttpBase(baseUrl);
+    this.closed = false;
   }
 
   get baseUrl(): string {
@@ -95,6 +131,8 @@ export class DirectHttpTransport {
   }
 
   close(): void {
+    this.closed = true;
+    this.closeGen += 1;
     if (this.httpAgent) {
       this.httpAgent.destroy();
       this.httpAgent = undefined;
@@ -105,14 +143,20 @@ export class DirectHttpTransport {
     }
   }
 
-  private getHttpAgent(): http.Agent {
+  private getHttpAgent(op?: string): http.Agent {
+    if (this.closed) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op);
+    }
     if (!this.httpAgent) {
       this.httpAgent = new http.Agent({ keepAlive: true });
     }
     return this.httpAgent;
   }
 
-  private getHttpsAgent(): https.Agent {
+  private getHttpsAgent(op?: string): https.Agent {
+    if (this.closed) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op);
+    }
     if (!this.httpsAgent) {
       this.httpsAgent = new https.Agent({
         keepAlive: true,
@@ -122,11 +166,14 @@ export class DirectHttpTransport {
     return this.httpsAgent;
   }
 
-  private getTransportRequestOpts(isHttps: boolean): http.RequestOptions | https.RequestOptions {
+  private getTransportRequestOpts(
+    isHttps: boolean,
+    op?: string,
+  ): http.RequestOptions | https.RequestOptions {
     if (!isHttps) {
-      return { agent: this.getHttpAgent() };
+      return { agent: this.getHttpAgent(op) };
     }
-    const opts: https.RequestOptions = { agent: this.getHttpsAgent() };
+    const opts: https.RequestOptions = { agent: this.getHttpsAgent(op) };
     if (typeof this.tlsOpts.servername === "string") {
       opts.servername = this.tlsOpts.servername;
     }
@@ -237,8 +284,12 @@ export class DirectHttpTransport {
     const isHttps = u.protocol === "https:";
     const clientMod = isHttps ? https : http;
     const bodyBuf = opts.body !== undefined ? Buffer.from(opts.body, "utf8") : undefined;
+    const closeGen = this.closeGen;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.closed || this.closeGen !== closeGen) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", opts.op);
+      }
       const reqNonce = genNonceHex();
       const wireBody = bodyBuf !== undefined ? this.encryptReqBody(bodyBuf, reqNonce) : undefined;
       const contentSha = wireBody ? sha256Hex(wireBody) : EMPTY_SHA256_HEX;
@@ -280,6 +331,13 @@ export class DirectHttpTransport {
           settled = true;
           clearTimeout(timer);
           opts.signal?.removeEventListener("abort", onAbort);
+          if (
+            (this.closed || this.closeGen !== closeGen) &&
+            !(err instanceof OpsletError && err.code === ErrorCode.TIMEOUT)
+          ) {
+            reject(new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", opts.op));
+            return;
+          }
           reject(err);
         };
 
@@ -288,7 +346,7 @@ export class DirectHttpTransport {
           {
             method: opts.method,
             headers: reqHeaders,
-            ...this.getTransportRequestOpts(isHttps),
+            ...this.getTransportRequestOpts(isHttps, opts.op),
           },
           (res) => {
             const maxBodyBytes = 8 * 1024 * 1024;
@@ -404,8 +462,9 @@ export class DirectHttpTransport {
     limit: number,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    const validTaskId = validateTaskId(taskId, "exec.log");
     const resp = await this.requestText(
-      `${this.httpBase}/v1/tasks/${encodeURIComponent(taskId)}/log?offset=${offset}&limit=${limit}`,
+      `${this.httpBase}/v1/tasks/${encodeURIComponent(validTaskId)}/log?offset=${offset}&limit=${limit}`,
       {
         method: "GET",
         timeoutMs: this.defaultTimeoutMs,
@@ -439,13 +498,18 @@ export class DirectHttpTransport {
     payload: Record<string, unknown> | undefined,
     timeoutMs: number,
     op: string,
+    expectedCloseGen?: number,
   ): Promise<{ statusCode: number; parsed: Record<string, unknown>; rawText: string }> {
     const isHttps = url.protocol === "https:";
     const clientMod = isHttps ? https : http;
     const bodyBuf =
       payload !== undefined ? Buffer.from(JSON.stringify(payload), "utf8") : Buffer.alloc(0);
+    const closeGen = expectedCloseGen ?? this.closeGen;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.closed || this.closeGen !== closeGen) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op);
+      }
       const reqNonce = genNonceHex();
       const wireBody = this.encryptReqBody(bodyBuf, reqNonce);
       const bodySha = wireBody.length > 0 ? sha256Hex(wireBody) : EMPTY_SHA256_HEX;
@@ -480,6 +544,13 @@ export class DirectHttpTransport {
           clearTimeout(timer);
           resRef?.destroy();
           if (!req.destroyed) req.destroy();
+          if (
+            (this.closed || this.closeGen !== closeGen) &&
+            !(err instanceof OpsletError && err.code === ErrorCode.TIMEOUT)
+          ) {
+            reject(new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op));
+            return;
+          }
           reject(err);
         };
         const req = clientMod.request(
@@ -487,7 +558,7 @@ export class DirectHttpTransport {
           {
             method,
             headers: reqHeaders,
-            ...this.getTransportRequestOpts(isHttps),
+            ...this.getTransportRequestOpts(isHttps, op),
           },
           (res) => {
             resRef = res;
@@ -586,10 +657,15 @@ export class DirectHttpTransport {
     ) => Promise<void>,
     idleTimeoutMs: number,
     computeEncryptedSha?: (cipher: ChaCha20Stream) => Promise<string>,
+    expectedCloseGen?: number,
   ): Promise<{ statusCode: number; parsed: Record<string, unknown>; rawText: string }> {
     const isHttps = url.protocol === "https:";
     const clientMod = isHttps ? https : http;
+    const closeGen = expectedCloseGen ?? this.closeGen;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.closed || this.closeGen !== closeGen) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.put");
+      }
       const reqNonce = genNonceHex();
       let wireSha = segSha;
       let txCipher: ChaCha20Stream | undefined;
@@ -609,6 +685,9 @@ export class DirectHttpTransport {
           key.fill(0);
           nonce.fill(0);
         }
+      }
+      if (this.closed || this.closeGen !== closeGen) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.put");
       }
       const signed = this.signHttpReqHeaders("PUT", url, wireSha, reqNonce);
       const reqHeaders: Record<string, string> = {
@@ -661,7 +740,12 @@ export class DirectHttpTransport {
           stopPump = true;
           if (resRef && !resRef.destroyed) resRef.destroy();
           if (!req.destroyed) req.destroy();
-          void pumpPromise.finally(() => reject(err));
+          const finalErr =
+            (this.closed || this.closeGen !== closeGen) &&
+            !(err instanceof OpsletError && err.code === ErrorCode.TIMEOUT)
+              ? new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.put")
+              : err;
+          void pumpPromise.finally(() => reject(finalErr));
         };
 
         const req = clientMod.request(
@@ -669,7 +753,7 @@ export class DirectHttpTransport {
           {
             method: "PUT",
             headers: reqHeaders,
-            ...this.getTransportRequestOpts(isHttps),
+            ...this.getTransportRequestOpts(isHttps, "file.put"),
           },
           (res) => {
             resRef = res;
@@ -832,6 +916,7 @@ export class DirectHttpTransport {
       onProgress?: ProgressCallback;
     },
   ): Promise<FileTransferResult> {
+    const closeGen = this.closeGen;
     const idleTimeoutMs = opts.timeoutMs ?? Math.max(this.defaultTimeoutMs, 30000);
     const isSeekable = typeof localSrc === "string" || localSrc instanceof Uint8Array;
     if (!isSeekable && opts.resumeId) {
@@ -841,9 +926,22 @@ export class DirectHttpTransport {
         "file.put",
       );
     }
+    if (
+      opts.segmentSize !== undefined &&
+      (typeof opts.segmentSize !== "number" ||
+        !Number.isSafeInteger(opts.segmentSize) ||
+        opts.segmentSize <= 0)
+    ) {
+      throw new OpsletError(
+        ErrorCode.BAD_REQUEST,
+        "invalid segmentSize: expected finite positive integer",
+        "file.put",
+      );
+    }
+    const rawReqSegSize = opts.segmentSize ?? HTTP_UPLOAD_SEG_BYTES;
     const reqSegSize = isSeekable
-      ? (opts.segmentSize ?? HTTP_UPLOAD_SEG_BYTES)
-      : Math.min(opts.segmentSize ?? HTTP_UPLOAD_SEG_BYTES, HTTP_UPLOAD_SEG_BYTES);
+      ? rawReqSegSize
+      : Math.min(rawReqSegSize, HTTP_UPLOAD_SEG_BYTES);
     const { totalSize, mtimeMs } = await statLocalSource(localSrc);
 
     const initBody: Record<string, unknown> = {
@@ -857,7 +955,14 @@ export class DirectHttpTransport {
     if (opts.resumeId) initBody.resume_id = opts.resumeId;
 
     const initUrl = new URL(`${this.httpBase}/v1/file/upload/init`);
-    const initResp = await this.httpJsonCall("POST", initUrl, initBody, idleTimeoutMs, "file.put");
+    const initResp = await this.httpJsonCall(
+      "POST",
+      initUrl,
+      initBody,
+      idleTimeoutMs,
+      "file.put",
+      closeGen,
+    );
     if (initResp.statusCode !== 200 || initResp.parsed.err) {
       const errObj = (initResp.parsed.err ?? {}) as Record<string, unknown>;
       throw new OpsletError(
@@ -875,26 +980,52 @@ export class DirectHttpTransport {
       );
     }
 
-    const uploadId = String(initResp.parsed.upload_id ?? "");
-    const resumeId = String(initResp.parsed.resume_id ?? uploadId);
-    let offset = typeof initResp.parsed.offset === "number" ? initResp.parsed.offset : 0;
-    if (
-      !Number.isSafeInteger(offset) ||
-      offset < 0 ||
-      (totalSize !== undefined && offset > totalSize)
+    const uploadId = validateUploadId(initResp.parsed.upload_id);
+    const rawResumeId = initResp.parsed.resume_id;
+    const resumeId =
+      typeof rawResumeId === "string" && rawResumeId.length > 0 ? rawResumeId : uploadId;
+    const rawOffset = initResp.parsed.offset;
+    let offset: number;
+    if (rawOffset === undefined) {
+      offset = 0;
+    } else if (
+      typeof rawOffset !== "number" ||
+      !Number.isSafeInteger(rawOffset) ||
+      rawOffset < 0
     ) {
+      throw new OpsletError(
+        ErrorCode.BAD_REQUEST,
+        `invalid initial upload offset from server: ${String(rawOffset)}`,
+        "file.put",
+      );
+    } else {
+      offset = rawOffset;
+    }
+    if (totalSize !== undefined && offset > totalSize) {
       throw new OpsletError(
         ErrorCode.BAD_REQUEST,
         `invalid initial upload offset from server: ${offset}`,
         "file.put",
       );
     }
-    const segSize =
-      typeof initResp.parsed.segment_size === "number" && initResp.parsed.segment_size > 0
-        ? isSeekable
-          ? initResp.parsed.segment_size
-          : Math.min(initResp.parsed.segment_size, HTTP_UPLOAD_SEG_BYTES)
-        : HTTP_UPLOAD_SEG_BYTES;
+    const rawSrvSegSize = initResp.parsed.segment_size;
+    let srvSegSize: number;
+    if (rawSrvSegSize === undefined) {
+      srvSegSize = reqSegSize;
+    } else if (
+      typeof rawSrvSegSize !== "number" ||
+      !Number.isSafeInteger(rawSrvSegSize) ||
+      rawSrvSegSize <= 0
+    ) {
+      throw new OpsletError(
+        ErrorCode.BAD_REQUEST,
+        `invalid segment_size from server: ${String(rawSrvSegSize)}`,
+        "file.put",
+      );
+    } else {
+      srvSegSize = rawSrvSegSize;
+    }
+    const segSize = isSeekable ? srvSegSize : Math.min(srvSegSize, HTTP_UPLOAD_SEG_BYTES);
     if (!isSeekable && offset > 0) {
       throw new OpsletError(
         ErrorCode.BAD_REQUEST,
@@ -904,7 +1035,7 @@ export class DirectHttpTransport {
     }
 
     const abortUploadBestEffort = async () => {
-      if (!uploadId) return;
+      if (!uploadId || this.closed || this.closeGen !== closeGen) return;
       try {
         await this.httpJsonCall(
           "DELETE",
@@ -912,6 +1043,7 @@ export class DirectHttpTransport {
           undefined,
           5000,
           "file.put",
+          closeGen,
         );
       } catch {
         // best effort
@@ -935,8 +1067,14 @@ export class DirectHttpTransport {
       );
       let lastErr: unknown;
       for (let attempt = 0; attempt < HTTP_SEG_MAX_RETRIES; attempt += 1) {
+        if (this.closed || this.closeGen !== closeGen) {
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.put");
+        }
         if (attempt > 0) {
           await new Promise((r) => setTimeout(r, 500 * (1 << (attempt - 1))));
+        }
+        if (this.closed || this.closeGen !== closeGen) {
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.put");
         }
         let resp: { statusCode: number; parsed: Record<string, unknown>; rawText: string };
         try {
@@ -947,9 +1085,15 @@ export class DirectHttpTransport {
             writeBody,
             idleTimeoutMs,
             computeEncryptedSha,
+            closeGen,
           );
         } catch (err) {
           lastErr = err;
+          if (this.closed || this.closeGen !== closeGen) {
+            throw err instanceof OpsletError && err.code === ErrorCode.INTERNAL_ERROR
+              ? err
+              : new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.put");
+          }
           if (
             err instanceof OpsletError &&
             err.code !== ErrorCode.TIMEOUT &&
@@ -964,8 +1108,18 @@ export class DirectHttpTransport {
           continue;
         }
         if (resp.statusCode === 200 && !resp.parsed.err) {
-          const newOff =
-            typeof resp.parsed.offset === "number" ? resp.parsed.offset : segOffset + segLen;
+          const rawNewOff = resp.parsed.offset;
+          if (
+            rawNewOff !== undefined &&
+            (typeof rawNewOff !== "number" || !Number.isSafeInteger(rawNewOff))
+          ) {
+            throw new OpsletError(
+              ErrorCode.INTERNAL_ERROR,
+              `unexpected upload offset: expected ${segOffset + segLen}, got ${String(rawNewOff)}`,
+              "file.put",
+            );
+          }
+          const newOff = rawNewOff ?? segOffset + segLen;
           if (newOff !== segOffset + segLen) {
             throw new OpsletError(
               ErrorCode.INTERNAL_ERROR,
@@ -975,7 +1129,11 @@ export class DirectHttpTransport {
           }
           return newOff;
         }
-        if (resp.statusCode === 409 && typeof resp.parsed.offset === "number") {
+        if (
+          resp.statusCode === 409 &&
+          typeof resp.parsed.offset === "number" &&
+          Number.isSafeInteger(resp.parsed.offset)
+        ) {
           const srvOff = resp.parsed.offset;
           if (srvOff === segOffset + segLen) {
             return srvOff;
@@ -1242,6 +1400,7 @@ export class DirectHttpTransport {
         commitBody,
         idleTimeoutMs,
         "file.put",
+        closeGen,
       );
       if (commitResp.statusCode !== 200 || commitResp.parsed.err) {
         const errObj = (commitResp.parsed.err ?? {}) as Record<string, unknown>;
@@ -1252,8 +1411,14 @@ export class DirectHttpTransport {
         );
       }
 
+      const commitSize =
+        typeof commitResp.parsed.size === "number" &&
+        Number.isSafeInteger(commitResp.parsed.size) &&
+        commitResp.parsed.size >= 0
+          ? commitResp.parsed.size
+          : finalSize;
       return {
-        size: typeof commitResp.parsed.size === "number" ? commitResp.parsed.size : finalSize,
+        size: commitSize,
         resumeId,
       };
     } catch (err) {
@@ -1276,6 +1441,7 @@ export class DirectHttpTransport {
       progressTotal?: number;
       idleTimeoutMs: number;
       onProgress?: ProgressCallback;
+      closeGen?: number;
     },
   ): Promise<{
     status: number;
@@ -1286,8 +1452,16 @@ export class DirectHttpTransport {
     const isHttps = u.protocol === "https:";
     const clientMod = isHttps ? https : http;
     const expectedStatus = opts.rangeHeader !== undefined ? 206 : 200;
+    const closeGen = opts.closeGen ?? this.closeGen;
+
+    if (!(opts.idleTimeoutMs > 0)) {
+      throw new OpsletError(ErrorCode.TIMEOUT, "GET /v1/file timed out", "file.get");
+    }
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.closed || this.closeGen !== closeGen) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.get");
+      }
       const signed = this.signHttpReqHeaders("GET", u, EMPTY_SHA256_HEX);
       const reqHeaders: Record<string, string> = {
         ...signed.headers,
@@ -1298,38 +1472,63 @@ export class DirectHttpTransport {
       let resRef: http.IncomingMessage | undefined;
       let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let rejectHeaderWait: ((err: Error) => void) | undefined;
       const resetIdle = () => {
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
           timedOut = true;
-          req?.destroy();
-          resRef?.destroy();
+          const err = new OpsletError(ErrorCode.TIMEOUT, "GET /v1/file timed out", "file.get");
+          rejectHeaderWait?.(err);
+          resRef?.destroy(err);
+          req?.destroy(err);
         }, opts.idleTimeoutMs);
       };
-      resetIdle();
 
       let earlyResErr: Error | undefined;
       try {
         const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+          let headerSettled = false;
+          const settleResolve = (incoming: http.IncomingMessage) => {
+            if (headerSettled) return;
+            headerSettled = true;
+            rejectHeaderWait = undefined;
+            resolve(incoming);
+          };
+          const settleReject = (err: Error) => {
+            if (headerSettled) return;
+            headerSettled = true;
+            rejectHeaderWait = undefined;
+            reject(err);
+          };
+          rejectHeaderWait = settleReject;
+          resetIdle();
           req = clientMod.request(
             u,
             {
               method: "GET",
               headers: reqHeaders,
-              ...this.getTransportRequestOpts(isHttps),
+              ...this.getTransportRequestOpts(isHttps, "file.get"),
             },
             (incoming) => {
+              if (timedOut || headerSettled) {
+                incoming.on("error", () => {});
+                incoming.destroy();
+                return;
+              }
               resRef = incoming;
               resetIdle();
               incoming.on("error", (err) => {
                 earlyResErr = err;
               });
-              resolve(incoming);
+              settleResolve(incoming);
             },
           );
-          req.on("error", reject);
+          req.on("error", settleReject);
           req.end();
         });
+        if (timedOut) {
+          throw new OpsletError(ErrorCode.TIMEOUT, "GET /v1/file timed out", "file.get");
+        }
         if (earlyResErr) {
           throw earlyResErr;
         }
@@ -1353,10 +1552,20 @@ export class DirectHttpTransport {
               break;
             }
           }
+          if (timedOut) {
+            throw new OpsletError(ErrorCode.TIMEOUT, "GET /v1/file timed out", "file.get");
+          }
           if (errTruncated) {
             throw new OpsletError(
               ErrorCode.INTERNAL_ERROR,
               `GET /v1/file error response exceeds max size (HTTP ${status})`,
+              "file.get",
+            );
+          }
+          if (!res.complete) {
+            throw new OpsletError(
+              ErrorCode.INTERNAL_ERROR,
+              `truncated HTTP error response (HTTP ${status})`,
               "file.get",
             );
           }
@@ -1451,6 +1660,9 @@ export class DirectHttpTransport {
           const crEnd = Number(m[2]);
           const crTotal = Number(m[3]);
           if (
+            !Number.isSafeInteger(crStart) ||
+            !Number.isSafeInteger(crEnd) ||
+            !Number.isSafeInteger(crTotal) ||
             crStart > crEnd ||
             crEnd >= crTotal ||
             (opts.expectedRangeStart !== undefined && crStart !== opts.expectedRangeStart)
@@ -1472,6 +1684,14 @@ export class DirectHttpTransport {
           }
           totalSize = crTotal;
           expectedRangeLen = crEnd - crStart + 1;
+          if (expectedLen !== undefined && expectedLen !== expectedRangeLen) {
+            res.destroy();
+            throw new OpsletError(
+              ErrorCode.CHECKSUM_MISMATCH,
+              `Content-Length (${expectedLen}) does not match Content-Range (${expectedRangeLen})`,
+              "file.get",
+            );
+          }
         }
 
         const rawMtime = res.headers["x-file-mtime"];
@@ -1512,17 +1732,18 @@ export class DirectHttpTransport {
             nonce.fill(0);
           }
         }
+        const maxExpectedLen = expectedLen ?? expectedRangeLen;
         let received = 0;
 
         for await (const chunk of res) {
           resetIdle();
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           if (buf.length > 0) {
-            if (expectedLen !== undefined && received + buf.length > expectedLen) {
+            if (maxExpectedLen !== undefined && received + buf.length > maxExpectedLen) {
               res.destroy();
               throw new OpsletError(
                 ErrorCode.CHECKSUM_MISMATCH,
-                `HTTP download exceeded expected Content-Length (${expectedLen} bytes)`,
+                `HTTP download exceeded expected length (${maxExpectedLen} bytes)`,
                 "file.get",
               );
             }
@@ -1534,6 +1755,9 @@ export class DirectHttpTransport {
               await opts.onProgress(opts.progressBase + received, opts.progressTotal ?? totalSize);
             }
           }
+        }
+        if (timedOut) {
+          throw new OpsletError(ErrorCode.TIMEOUT, "GET /v1/file timed out", "file.get");
         }
         if (!res.complete) {
           throw new OpsletError(
@@ -1573,6 +1797,9 @@ export class DirectHttpTransport {
         if (timedOut) {
           throw new OpsletError(ErrorCode.TIMEOUT, "GET /v1/file timed out", "file.get");
         }
+        if (this.closed || this.closeGen !== closeGen) {
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.get");
+        }
         if (err instanceof OpsletError) {
           throw err;
         }
@@ -1603,6 +1830,7 @@ export class DirectHttpTransport {
     timeoutMs?: number,
     rangeHeader?: string,
   ): Promise<FileTransferResult> {
+    const closeGen = this.closeGen;
     const u = new URL(`${this.httpBase}/v1/file?path=${encodeURIComponent(remotePath)}`);
     const idleTimeoutMs = timeoutMs ?? Math.max(this.defaultTimeoutMs, 30000);
     const writer = AtomicFileWriter.deferred(localDst);
@@ -1613,6 +1841,7 @@ export class DirectHttpTransport {
         progressBase: 0,
         idleTimeoutMs,
         onProgress,
+        closeGen,
       });
       if (first.status !== 413) {
         if (first.bytesWritten === 0 && onProgress) {
@@ -1636,8 +1865,14 @@ export class DirectHttpTransport {
         let lastErr: unknown;
         const maxRangeAttempts = writer.isSeekable ? HTTP_SEG_MAX_RETRIES : 1;
         for (let attempt = 0; attempt < maxRangeAttempts; attempt += 1) {
+          if (this.closed || this.closeGen !== closeGen) {
+            throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.get");
+          }
           if (attempt > 0) {
             await new Promise((r) => setTimeout(r, 500 * (1 << (attempt - 1))));
+            if (this.closed || this.closeGen !== closeGen) {
+              throw new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.get");
+            }
             if (writer.isSeekable) {
               await writer.truncateAndSeek(offset);
             }
@@ -1652,10 +1887,16 @@ export class DirectHttpTransport {
               progressTotal: totalSize,
               idleTimeoutMs,
               onProgress,
+              closeGen,
             });
             break;
           } catch (err) {
             lastErr = err;
+            if (this.closed || this.closeGen !== closeGen) {
+              throw err instanceof OpsletError && err.code === ErrorCode.INTERNAL_ERROR
+                ? err
+                : new OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", "file.get");
+            }
             if (
               attempt + 1 >= maxRangeAttempts ||
               (err instanceof OpsletError &&

@@ -21,6 +21,7 @@ import {
   type RemoteTask,
   spawnStreamTask,
 } from "./client.js";
+import { validateTaskId } from "./httpTransport.js";
 import { logWarn, type OpsletLogger } from "./logger.js";
 import { type PendingRpc, StreamMux } from "./mux.js";
 import {
@@ -507,11 +508,9 @@ export class NodeHandle {
   }
 
   async execLog(taskId: string, options: ExecLogOptions = {}): Promise<Record<string, unknown>> {
-    if (!taskId) {
-      throw new OpsletError(ErrorCode.BAD_REQUEST, "taskId is required", "exec.log");
-    }
+    const validTaskId = validateTaskId(taskId, "exec.log");
     const { offset, limit } = normalizeExecLogOptions(options);
-    return this.rpc("exec.log", { task_id: taskId, offset, limit });
+    return this.rpc("exec.log", { task_id: validTaskId, offset, limit });
   }
 
   async exec(cmdOrOpts: string | ExecOptions): Promise<ExecResult> {

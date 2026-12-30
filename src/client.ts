@@ -654,7 +654,7 @@ export class DirectClient {
             }
           } else if (unwrapped.flags === RecType.DATA_CTRL) {
             try {
-              const env = parseEnvelope(unwrapped.payload.toString("utf8"));
+              const env = parseEnvelope(unwrapped.payload);
               await this.handleEnvelope(env);
             } catch (err) {
               logDebug(this.logger, "ignored malformed WS JSON envelope", {
@@ -945,6 +945,16 @@ export class DirectClient {
       return out;
     }
 
+    return this.wsRpc(op, data, opts);
+  }
+
+  private wsRpc(
+    op: string,
+    data: Record<string, unknown> = {},
+    opts: { timeoutMs?: number; onReply?: (data: Record<string, unknown>) => void } = {},
+  ): Promise<Record<string, unknown>> {
+    const effTimeout = opts.timeoutMs ?? this.timeoutMs;
+    const env = makeReqEnvelope(op, data);
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(env.id);
@@ -969,6 +979,27 @@ export class DirectClient {
         reject(err);
       });
     });
+  }
+
+  private wsRpcForGen(
+    expectedGen: number,
+    op: string,
+    data: Record<string, unknown> = {},
+    opts: { timeoutMs?: number; onReply?: (data: Record<string, unknown>) => void } = {},
+  ): Promise<Record<string, unknown>> {
+    if (this.connectGen !== expectedGen) {
+      return Promise.reject(new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", op));
+    }
+    if (
+      this.activeTransportMode !== "ws" ||
+      !this.ws ||
+      this.ws.readyState !== WebSocket.OPEN
+    ) {
+      return Promise.reject(
+        new OpsletError(ErrorCode.INTERNAL_ERROR, "websocket not connected", op),
+      );
+    }
+    return this.wsRpc(op, data, opts);
   }
 
   async info(): Promise<Record<string, unknown>> {
@@ -1129,7 +1160,11 @@ export class DirectClient {
     remotePath: string,
     options: PutFileOptions = {},
   ): Promise<FileTransferResult> {
+    const startGen = this.connectGen;
     await this.connect();
+    if (this.connectGen !== startGen) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "file.put");
+    }
     const chunkSize = normalizeChunkSize(options.chunkSize, DEFAULT_STREAM_CHUNK_SIZE);
     const overwrite = options.overwrite ?? true;
 
@@ -1152,11 +1187,12 @@ export class DirectClient {
       resumeId: options.resumeId,
       timeoutMs: options.timeoutMs,
       onProgress: options.onProgress,
+      startGen,
     });
   }
 
-  private async ensureWsConnectedForResume(): Promise<void> {
-    const gen = this.connectGen;
+  private async ensureWsConnectedForResume(expectedGen?: number): Promise<void> {
+    const gen = expectedGen ?? this.connectGen;
     for (;;) {
       if (this.connectGen !== gen) {
         throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
@@ -1197,9 +1233,11 @@ export class DirectClient {
       resumeId?: string;
       timeoutMs?: number;
       onProgress?: ProgressCallback;
+      startGen: number;
     },
   ): Promise<FileTransferResult> {
     const ackTimeoutMs = opts.timeoutMs ?? Math.max(this.timeoutMs, 30000);
+    const startGen = opts.startGen;
     return putFileViaStream(
       localSrc,
       remotePath,
@@ -1215,12 +1253,13 @@ export class DirectClient {
       },
       {
         mux: this.mux,
-        rpc: (op, d, rpcOpts) => this.rpc(op, d, rpcOpts),
+        rpc: (op, d, rpcOpts) => this.wsRpcForGen(startGen, op, d, rpcOpts),
         sendFrame: (f) => this.wsSendFrame(f),
         sendEvent: (op, d) => this.sendControlEvent(op, d),
         sendFileAbort: (xferId, streamId, reason, rid) =>
           this.sendFileAbort(xferId, streamId, reason, rid),
-        ensureConnected: () => this.ensureWsConnectedForResume(),
+        ensureConnected: () => this.ensureWsConnectedForResume(startGen),
+        shouldRetry: () => this.connectGen === startGen,
       },
     );
   }
@@ -1231,7 +1270,11 @@ export class DirectClient {
     options: GetFileOptions = {},
   ): Promise<FileTransferResult> {
     const rangeHeader = options.range !== undefined ? formatByteRange(options.range) : undefined;
+    const startGen = this.connectGen;
     await this.connect();
+    if (this.connectGen !== startGen) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "file.get");
+    }
     const chunkSize = normalizeChunkSize(options.chunkSize, DEFAULT_STREAM_CHUNK_SIZE);
 
     if (this.activeTransportMode === "http") {
@@ -1258,6 +1301,7 @@ export class DirectClient {
       options.window,
       options.onProgress,
       options.timeoutMs,
+      startGen,
     );
   }
 
@@ -1269,6 +1313,7 @@ export class DirectClient {
     window: number | undefined,
     onProgress?: ProgressCallback,
     timeoutMs?: number,
+    startGen: number = this.connectGen,
   ): Promise<FileTransferResult> {
     const idleTimeoutMs = timeoutMs ?? Math.max(this.timeoutMs, 30000);
     return getFileViaStream(
@@ -1277,12 +1322,13 @@ export class DirectClient {
       { chunkSize, segmentSize, window, idleTimeoutMs, onProgress },
       {
         mux: this.mux,
-        rpc: (op, d, rpcOpts) => this.rpc(op, d, rpcOpts),
+        rpc: (op, d, rpcOpts) => this.wsRpcForGen(startGen, op, d, rpcOpts),
         sendAck: (f) => this.wsSendFrame(f),
         sendEvent: (op, d) => this.sendControlEvent(op, d),
         sendFileAbort: (xferId, streamId, reason, rid) =>
           this.sendFileAbort(xferId, streamId, reason, rid),
-        ensureConnected: () => this.ensureWsConnectedForResume(),
+        ensureConnected: () => this.ensureWsConnectedForResume(startGen),
+        shouldRetry: () => this.connectGen === startGen,
       },
     );
   }

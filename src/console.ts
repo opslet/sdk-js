@@ -778,11 +778,20 @@ export class NodeHandle {
         );
       }
     }
-    const remoteSize = typeof doneData.size === "number" ? doneData.size : totalSize;
+    const rawSize = doneData.size;
+    if (typeof rawSize !== "number" || !Number.isSafeInteger(rawSize) || rawSize < 0) {
+      throw new OpsletError(
+        ErrorCode.BAD_REQUEST,
+        `invalid file.done size: ${String(rawSize)}`,
+        "file.put",
+      );
+    }
+    const remoteSize = rawSize;
     if (remoteSize !== totalSize) {
       throw new OpsletError(
         ErrorCode.CHECKSUM_MISMATCH,
         `remote size mismatch: expected ${totalSize}, got ${remoteSize}`,
+        "file.put",
       );
     }
 

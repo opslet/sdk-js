@@ -43,6 +43,7 @@ export const DEFAULT_MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024;
 
 const WS_MSG_HIGH_WATER = 64;
 const WS_MSG_LOW_WATER = 16;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 type RequestListenerFn = (req: http.IncomingMessage, res: http.ServerResponse) => void;
 type UpgradeListenerFn = (req: http.IncomingMessage, socket: Duplex, head: Buffer) => void;
@@ -719,8 +720,11 @@ export function attachToServer(
         }
         let parsed: unknown;
         try {
-          parsed = raw.length > 0 ? JSON.parse(raw.toString("utf8")) : {};
+          parsed = raw.length > 0 ? JSON.parse(utf8Decoder.decode(raw)) : {};
         } catch (err) {
+          if (err instanceof TypeError) {
+            throw new ProtocolError("invalid UTF-8 in JSON payload");
+          }
           if (err instanceof SyntaxError) {
             throw new ProtocolError("invalid JSON");
           }
@@ -769,8 +773,11 @@ export function attachToServer(
         const raw = preReadBody!;
         let parsed: unknown;
         try {
-          parsed = raw.length > 0 ? JSON.parse(raw.toString("utf8")) : {};
+          parsed = raw.length > 0 ? JSON.parse(utf8Decoder.decode(raw)) : {};
         } catch (err) {
+          if (err instanceof TypeError) {
+            throw new ProtocolError("invalid UTF-8 in JSON payload");
+          }
           if (err instanceof SyntaxError) {
             throw new ProtocolError("invalid JSON");
           }
@@ -1369,9 +1376,15 @@ export function attachToServer(
             }
 
             if (unwrapped.flags === RecType.DATA_CTRL) {
+              let ctrlText: string;
+              try {
+                ctrlText = utf8Decoder.decode(unwrapped.payload);
+              } catch {
+                throw new ProtocolError("invalid UTF-8 in WS control payload");
+              }
               const accepted = await hub.handleWsText(
                 session,
-                unwrapped.payload.toString("utf8"),
+                ctrlText,
                 token,
               );
               if (!accepted) {

@@ -45,6 +45,7 @@ const CTRL_PUBLISH_TIMEOUT_MS = 5_000;
 const MAX_NODE_DISPATCH_QUEUE = 256;
 const MAX_RATE_LIMIT_ENTRIES = 4096;
 const STATUS_MODE_MISMATCH_LOG_MS = 60_000;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 type InboundKind = "status" | "ctrlUp" | "streamUp";
 
@@ -1070,7 +1071,7 @@ export class MqttBridge {
       return false;
     }
     try {
-      const parsed = JSON.parse(payload.toString("utf8"));
+      const parsed = JSON.parse(utf8Decoder.decode(payload));
       return (
         Boolean(parsed) &&
         typeof parsed === "object" &&
@@ -1112,7 +1113,11 @@ export class MqttBridge {
         }
         return;
       }
-      jsonText = plain.toString("utf8");
+      try {
+        jsonText = utf8Decoder.decode(plain);
+      } catch {
+        return;
+      }
     } else {
       if (
         payload.length >= SEC_STATUS_MIN_SIZE &&
@@ -1125,7 +1130,11 @@ export class MqttBridge {
         this.logStatusModeMismatch(nodeId, false);
         return;
       }
-      jsonText = payload.toString("utf8");
+      try {
+        jsonText = utf8Decoder.decode(payload);
+      } catch {
+        return;
+      }
     }
     let parsed: unknown;
     try {
@@ -1211,7 +1220,12 @@ export class MqttBridge {
     const unwrapped = sec.unwrapData(this.aadCtrlUp(nodeId), payload);
     if (unwrapped.status !== "ok" || unwrapped.flags !== RecType.DATA_CTRL) return;
     this.cancelLivenessProbe(nodeId);
-    const text = unwrapped.payload.toString("utf8");
+    let text: string;
+    try {
+      text = utf8Decoder.decode(unwrapped.payload);
+    } catch {
+      return;
+    }
     if (this.deliverInfoResponse(nodeId, text)) return;
     if (!this.registeredNodes.has(nodeId)) return;
     await this.hub.handleMqttCtrl(nodeId, text);

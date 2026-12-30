@@ -1511,6 +1511,7 @@ export interface StreamPutContext {
   sendEvent: SendEventFn;
   sendFileAbort: (xferId: string, streamId: number, reason: string, resumeId?: string) => Promise<void>;
   ensureConnected?: () => Promise<void>;
+  shouldRetry?: () => boolean;
 }
 
 function isTransientStreamTransportError(err: unknown): boolean {
@@ -1590,13 +1591,26 @@ export async function putFileViaStream(
       const baseDelay = Math.min(30000, 1000 * (1 << Math.min(5, consecutiveFailures - 1)));
       const delayMs = Math.max(50, Math.min(baseDelay, opts.ackTimeoutMs));
       await new Promise((r) => setTimeout(r, delayMs));
+      if (ctx.shouldRetry && !ctx.shouldRetry()) {
+        const closedErr = new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "file.put");
+        if (resumeId) {
+          await Promise.resolve()
+            .then(() => ctx.sendFileAbort("", 0, closedErr.message, resumeId))
+            .catch(() => {});
+        }
+        throw closedErr;
+      }
       if (ctx.ensureConnected) {
         try {
           await ctx.ensureConnected();
         } catch (connErr) {
           lastErr = connErr;
           consecutiveFailures += 1;
-          if (!isRecoverableStreamError(connErr) || consecutiveFailures >= effMaxFails) {
+          if (
+            (ctx.shouldRetry && !ctx.shouldRetry()) ||
+            !isRecoverableStreamError(connErr) ||
+            consecutiveFailures >= effMaxFails
+          ) {
             if (resumeId) {
               const reason =
                 (connErr instanceof Error ? connErr.message : String(connErr)) ||
@@ -1724,6 +1738,7 @@ export async function putFileViaStream(
       const canRetry =
         seekable &&
         Boolean(resumeId) &&
+        (!ctx.shouldRetry || ctx.shouldRetry()) &&
         !(sender && nonRecoverableTransfers.has(sender)) &&
         consecutiveFailures < curMaxFails &&
         isRecoverableStreamError(err) &&
@@ -1756,6 +1771,7 @@ export interface StreamGetContext {
   sendEvent?: SendEventFn;
   sendFileAbort: (xferId: string, streamId: number, reason: string, resumeId?: string) => Promise<void>;
   ensureConnected?: () => Promise<void>;
+  shouldRetry?: () => boolean;
 }
 
 export async function getFileViaStream(
@@ -1788,19 +1804,29 @@ export async function getFileViaStream(
         const baseDelay = Math.min(30000, 1000 * (1 << Math.min(5, consecutiveFailures - 1)));
         const delayMs = Math.max(50, Math.min(baseDelay, opts.idleTimeoutMs));
         await new Promise((r) => setTimeout(r, delayMs));
+        if (ctx.shouldRetry && !ctx.shouldRetry()) {
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "file.get");
+        }
         if (ctx.ensureConnected) {
           try {
             await ctx.ensureConnected();
           } catch (connErr) {
             lastErr = connErr;
             consecutiveFailures += 1;
-            if (!isRecoverableStreamError(connErr) || consecutiveFailures >= effMaxFails) {
+            if (
+              (ctx.shouldRetry && !ctx.shouldRetry()) ||
+              !isRecoverableStreamError(connErr) ||
+              consecutiveFailures >= effMaxFails
+            ) {
               throw connErr;
             }
             continue;
           }
         }
         await writer.truncateAndSeek(confirmedOffset);
+        if (ctx.shouldRetry && !ctx.shouldRetry()) {
+          throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", "file.get");
+        }
       }
       if (confirmedOffset === 0) {
         expectedSize = undefined;
@@ -1951,6 +1977,7 @@ export async function getFileViaStream(
         const canRetry =
           writer.isSeekable &&
           !writer.isClosed &&
+          (!ctx.shouldRetry || ctx.shouldRetry()) &&
           !(receiver && nonRecoverableTransfers.has(receiver)) &&
           consecutiveFailures < curMaxFails &&
           isRecoverableStreamError(err) &&

@@ -33,6 +33,33 @@ export class MiniMqttBroker {
     this.port = 0;
     this.clients = new Set();
     this.retained = new Map();
+    this.connects = [];
+    this.subscribes = [];
+    this.holdConnack = false;
+    this.holdSuback = false;
+    this.heldConnacks = [];
+    this.heldSubacks = [];
+  }
+
+  releaseConnacks() {
+    const pending = this.heldConnacks.splice(0);
+    for (const fn of pending) fn();
+  }
+
+  releaseSubacks() {
+    const pending = this.heldSubacks.splice(0);
+    for (const fn of pending) fn();
+  }
+
+  dropClient(clientId) {
+    let dropped = 0;
+    for (const cl of Array.from(this.clients)) {
+      if (cl.clientId === clientId) {
+        cl.sock.destroy();
+        dropped += 1;
+      }
+    }
+    return dropped;
   }
 
   async start() {
@@ -93,6 +120,7 @@ export class MiniMqttBroker {
   handleSocket(sock) {
     const cl = {
       sock,
+      clientId: "",
       buf: Buffer.alloc(0),
       subs: new Map(),
       willTopic: null,
@@ -137,7 +165,9 @@ export class MiniMqttBroker {
           const cflags = body[pos];
           pos += 1 + 2;
           const cidLen = body.readUInt16BE(pos);
-          pos += 2 + cidLen;
+          pos += 2;
+          cl.clientId = body.subarray(pos, pos + cidLen).toString("utf8");
+          pos += cidLen;
           if (cflags & 0x04) {
             const wtLen = body.readUInt16BE(pos);
             pos += 2;
@@ -150,7 +180,17 @@ export class MiniMqttBroker {
             cl.willQos = (cflags >> 3) & 0x03;
             cl.willRetain = Boolean(cflags & 0x20);
           }
-          sock.write(Buffer.from([0x20, 0x02, 0x00, 0x00]));
+          this.connects.push(cl.clientId);
+          const sendConnack = () => {
+            if (!sock.destroyed) {
+              sock.write(Buffer.from([0x20, 0x02, 0x00, 0x00]));
+            }
+          };
+          if (this.holdConnack) {
+            this.heldConnacks.push(sendConnack);
+          } else {
+            sendConnack();
+          }
         } else if (pktType === 3) {
           const qos = (flags >> 1) & 0x03;
           const retain = Boolean(flags & 0x01);
@@ -186,14 +226,23 @@ export class MiniMqttBroker {
             granted.push(g);
             added.push([flt, g]);
           }
+          this.subscribes.push({ clientId: cl.clientId, topics: added.map(([flt]) => flt) });
           const sb = Buffer.concat([Buffer.from([(pid >> 8) & 0xff, pid & 0xff]), Buffer.from(granted)]);
-          sock.write(Buffer.concat([Buffer.from([0x90]), encodeRemLen(sb.length), sb]));
-          for (const [flt, g] of added) {
-            for (const [rt, { payload, qos }] of this.retained.entries()) {
-              if (topicMatches(flt, rt)) {
-                this.sendPublish(cl, rt, payload, Math.min(g, qos), true);
+          const sendSuback = () => {
+            if (sock.destroyed) return;
+            sock.write(Buffer.concat([Buffer.from([0x90]), encodeRemLen(sb.length), sb]));
+            for (const [flt, g] of added) {
+              for (const [rt, { payload, qos }] of this.retained.entries()) {
+                if (topicMatches(flt, rt)) {
+                  this.sendPublish(cl, rt, payload, Math.min(g, qos), true);
+                }
               }
             }
+          };
+          if (this.holdSuback) {
+            this.heldSubacks.push(sendSuback);
+          } else {
+            sendSuback();
           }
         } else if (pktType === 12) {
           sock.write(Buffer.from([0xd0, 0x00]));

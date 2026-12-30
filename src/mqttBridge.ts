@@ -105,6 +105,9 @@ export class MqttBridge {
   private readonly logger?: OpsletLogger;
 
   private client?: MqttClientLike;
+  private started = false;
+  private startPromise?: Promise<void>;
+  private abortStart?: (err: Error) => void;
   private brokerOffline = false;
   private readonly registeredNodes = new Set<string>();
   private readonly pendingOfflineNodes = new Set<string>();
@@ -113,7 +116,8 @@ export class MqttBridge {
   private readonly lastProbeMs = new Map<string, number>();
   private lastStatusMismatchLogMs = 0;
   private statusMismatchSuppressed = 0;
-  private readonly activeProbes = new Map<string, symbol>();
+  private readonly activeProbes = new Map<string, Promise<void>>();
+  private readonly inflightProbes = new Set<Promise<void>>();
   private readonly delayedProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Nodes that announced online:true while a liveness probe was already in flight. */
   private readonly onlineDuringProbe = new Set<string>();
@@ -696,21 +700,26 @@ export class MqttBridge {
     }
     this.lastProbeMs.set(nodeId, now);
     const epoch = this.connectionEpoch;
-    const probeToken = Symbol("probe");
-    this.activeProbes.set(nodeId, probeToken);
-
-    void (async () => {
+    let probePromise!: Promise<void>;
+    probePromise = Promise.resolve().then(async () => {
       try {
+        if (
+          !this.client ||
+          epoch !== this.connectionEpoch ||
+          this.activeProbes.get(nodeId) !== probePromise
+        ) {
+          return;
+        }
         const node = this.hub.getNode(nodeId);
         await node.rpc("sys.ping", {}, { timeoutMs: LIVENESS_PROBE_TIMEOUT_MS });
-        if (epoch === this.connectionEpoch && this.activeProbes.get(nodeId) === probeToken) {
+        if (epoch === this.connectionEpoch && this.activeProbes.get(nodeId) === probePromise) {
           this.onlineDuringProbe.delete(nodeId);
         }
       } catch {
         if (
           !this.client ||
           epoch !== this.connectionEpoch ||
-          this.activeProbes.get(nodeId) !== probeToken
+          this.activeProbes.get(nodeId) !== probePromise
         ) {
           return;
         }
@@ -736,11 +745,14 @@ export class MqttBridge {
           void this.startActivation(nodeId).catch(() => {});
         }
       } finally {
-        if (this.activeProbes.get(nodeId) === probeToken) {
+        this.inflightProbes.delete(probePromise);
+        if (this.activeProbes.get(nodeId) === probePromise) {
           this.activeProbes.delete(nodeId);
         }
       }
-    })();
+    });
+    this.activeProbes.set(nodeId, probePromise);
+    this.inflightProbes.add(probePromise);
   }
 
   // ------------------------------------------------------------------
@@ -794,8 +806,24 @@ export class MqttBridge {
   // ------------------------------------------------------------------
 
   async start(connectTimeoutMs = 10000): Promise<void> {
-    if (this.client) return;
+    if (this.started && this.client) return;
+    if (this.startPromise) {
+      return this.startPromise;
+    }
 
+    const startEpoch = this.connectionEpoch;
+    const task = this.startInternal(startEpoch, connectTimeoutMs);
+    this.startPromise = task;
+    try {
+      await task;
+    } finally {
+      if (this.startPromise === task) {
+        this.startPromise = undefined;
+      }
+    }
+  }
+
+  private async startInternal(startEpoch: number, connectTimeoutMs: number): Promise<void> {
     let mqttMod: { connect: (url: string, opts: Record<string, unknown>) => MqttClientLike };
     try {
       const modName = "mqtt";
@@ -807,10 +835,15 @@ export class MqttBridge {
       );
     }
 
+    if (this.connectionEpoch !== startEpoch) {
+      throw new OpsletError(ErrorCode.INTERNAL_ERROR, "MQTT bridge stopped");
+    }
+
     const connectOpts: Record<string, unknown> = {
       clientId: this.clientId,
       keepalive: this.keepalive,
       clean: true,
+      resubscribe: false,
       protocolVersion: 4,
       connectTimeout: connectTimeoutMs,
       ...this.tlsOpts,
@@ -823,6 +856,7 @@ export class MqttBridge {
     }
     const client = mqttMod.connect(this.brokerUrl, connectOpts);
     this.client = client;
+    this.brokerOffline = false;
 
     const topics = [this.topicStatus(), this.topicCtrlUpPattern(), this.topicStreamUpPattern()];
 
@@ -839,7 +873,7 @@ export class MqttBridge {
     });
 
     const markAllOffline = () => {
-      if (this.client && this.client !== client) return;
+      if (this.client !== client) return;
       if (
         this.brokerOffline &&
         this.registeredNodes.size === 0 &&
@@ -857,7 +891,8 @@ export class MqttBridge {
       this.pendingReactivation.clear();
       // Snapshot and clear synchronously: a fast reconnect must not resurrect
       // sessions that the old broker connection was holding.
-      for (const nid of this.registeredNodes) {
+      const nodesToReset = Array.from(this.registeredNodes);
+      for (const nid of nodesToReset) {
         this.pendingOfflineNodes.add(nid);
       }
       this.registeredNodes.clear();
@@ -866,17 +901,25 @@ export class MqttBridge {
       this.lastProbeMs.clear();
       this.activeProbes.clear();
       this.onlineDuringProbe.clear();
+      for (const nid of nodesToReset) {
+        try {
+          this.hub.resetMqttNodeSession(nid, "MQTT broker disconnected");
+        } catch {
+          // isolate hub reset errors
+        }
+      }
       const inFlight = Array.from(this.nodeDispatchQueues.values(), (e) =>
         e.chain.catch(() => {}),
       );
       const activations = Array.from(this.activationTasks.values(), (t) =>
         t.catch(() => {}),
       );
+      const probes = Array.from(this.inflightProbes, (p) => p.catch(() => {}));
       this.offlineChain = this.offlineChain
         .catch(() => {})
         .then(async () => {
-          if (inFlight.length > 0 || activations.length > 0) {
-            await Promise.all([...inFlight, ...activations]);
+          if (inFlight.length > 0 || activations.length > 0 || probes.length > 0) {
+            await Promise.all([...inFlight, ...activations, ...probes]);
           }
           if (this.connectionEpoch !== epoch) return;
           for (const nid of Array.from(this.pendingOfflineNodes)) {
@@ -898,70 +941,90 @@ export class MqttBridge {
     client.on("close", markAllOffline);
 
     let initialSettled = false;
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        initialSettled = true;
-        reject(new Error("MQTT bridge connect timed out"));
-      }, connectTimeoutMs);
-
-      const onConnect = () => {
-        if (this.client !== client) return;
-        this.brokerOffline = false;
-        client.subscribe(topics, { qos: 1 }, (err, granted) => {
-          if (this.client !== client) return;
-          let subErr: Error | null = err ?? null;
-          if (!subErr) {
-            if (!Array.isArray(granted) || granted.length !== topics.length) {
-              subErr = new OpsletError(
-                ErrorCode.INTERNAL_ERROR,
-                `MQTT subscription count mismatch: expected ${topics.length}, got ${Array.isArray(granted) ? granted.length : 0}`,
-              );
-            } else if (granted.some((g) => g.qos === 128 || g.qos > 2 || g.qos < 0)) {
-              const failed = granted
-                .filter((g) => g.qos === 128 || g.qos > 2 || g.qos < 0)
-                .map((g) => g.topic);
-              subErr = new OpsletError(
-                ErrorCode.INTERNAL_ERROR,
-                `MQTT subscription rejected by broker: ${failed.join(", ")}`,
-              );
-            }
-          }
-          if (!initialSettled) {
-            initialSettled = true;
-            clearTimeout(timer);
-            client.off("error", onInitialError);
-            if (subErr) reject(subErr);
-            else resolve();
-            return;
-          }
-          if (subErr) {
-            // Reconnect subscription rejected/incomplete: drop transport and let mqtt.js retry.
-            markAllOffline();
-            if (client.stream && typeof client.stream.destroy === "function") {
-              client.stream.destroy();
-            } else if (typeof client.reconnect === "function") {
-              client.reconnect();
-            }
-          }
-        });
-      };
-
-      const onInitialError = (err: Error) => {
-        if (!initialSettled) {
+    let abortFn: ((err: Error) => void) | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const settle = (err?: Error) => {
+          if (initialSettled) return;
           initialSettled = true;
           clearTimeout(timer);
-          reject(err);
-        }
-      };
+          client.off("error", onInitialError);
+          if (this.abortStart === abortFn) {
+            this.abortStart = undefined;
+          }
+          if (err) reject(err);
+          else resolve();
+        };
 
-      client.on("connect", onConnect);
-      client.once("error", onInitialError);
-      // Prevent unhandled 'error' events during transient broker drops after initial connect
-      client.on("error", () => {});
-    }).catch(async (err) => {
-      await this.stop();
+        const timer = setTimeout(() => {
+          settle(new Error("MQTT bridge connect timed out"));
+        }, connectTimeoutMs);
+
+        abortFn = (err: Error) => {
+          settle(err);
+        };
+        this.abortStart = abortFn;
+
+        const onConnect = () => {
+          if (this.client !== client) return;
+          this.brokerOffline = false;
+          client.subscribe(topics, { qos: 1 }, (err, granted) => {
+            if (this.client !== client) return;
+            let subErr: Error | null = err ?? null;
+            if (!subErr) {
+              if (!Array.isArray(granted) || granted.length !== topics.length) {
+                subErr = new OpsletError(
+                  ErrorCode.INTERNAL_ERROR,
+                  `MQTT subscription count mismatch: expected ${topics.length}, got ${Array.isArray(granted) ? granted.length : 0}`,
+                );
+              } else if (granted.some((g) => g.qos === 128 || g.qos > 2 || g.qos < 0)) {
+                const failed = granted
+                  .filter((g) => g.qos === 128 || g.qos > 2 || g.qos < 0)
+                  .map((g) => g.topic);
+                subErr = new OpsletError(
+                  ErrorCode.INTERNAL_ERROR,
+                  `MQTT subscription rejected by broker: ${failed.join(", ")}`,
+                );
+              }
+            }
+            if (!initialSettled) {
+              settle(subErr ?? undefined);
+              return;
+            }
+            if (subErr) {
+              // Reconnect subscription rejected/incomplete: drop transport and let mqtt.js retry.
+              markAllOffline();
+              if (client.stream && typeof client.stream.destroy === "function") {
+                client.stream.destroy();
+              } else if (typeof client.reconnect === "function") {
+                client.reconnect();
+              }
+            }
+          });
+        };
+
+        const onInitialError = (err: Error) => {
+          settle(err);
+        };
+
+        client.on("connect", onConnect);
+        client.once("error", onInitialError);
+        // Prevent unhandled 'error' events during transient broker drops after initial connect
+        client.on("error", () => {});
+      });
+      if (this.client !== client) {
+        throw new OpsletError(ErrorCode.INTERNAL_ERROR, "MQTT bridge stopped");
+      }
+      this.started = true;
+    } catch (err) {
+      if (this.abortStart === abortFn) {
+        this.abortStart = undefined;
+      }
+      if (this.client === client) {
+        await this.stop();
+      }
       throw err;
-    });
+    }
   }
 
   private async handleMessage(nodeId: string, kind: InboundKind, payload: Buffer): Promise<void> {
@@ -1196,13 +1259,28 @@ export class MqttBridge {
 
   async stop(): Promise<void> {
     const cl = this.client;
+    this.started = false;
     this.brokerOffline = false;
     this.connectionEpoch += 1;
     this.client = undefined;
+    this.startPromise = undefined;
+    const abortStart = this.abortStart;
+    this.abortStart = undefined;
+    if (abortStart) {
+      abortStart(new OpsletError(ErrorCode.INTERNAL_ERROR, "MQTT bridge stopped"));
+    }
     this.abortPendingPublishes("MQTT bridge stopped");
     this.abortWaiters();
     this.cancelAllDelayedProbes();
     this.pendingReactivation.clear();
+    const nodesToReset = new Set([...this.registeredNodes, ...this.pendingOfflineNodes]);
+    for (const nid of nodesToReset) {
+      try {
+        this.hub.resetMqttNodeSession(nid, "MQTT bridge stopped");
+      } catch {
+        // isolate hub reset errors
+      }
+    }
     if (cl) {
       await new Promise<void>((resolve) => {
         let settled = false;
@@ -1216,14 +1294,33 @@ export class MqttBridge {
         cl.end(true, {}, finish);
       });
     }
-    await Promise.allSettled(Array.from(this.activationTasks.values()));
     while (true) {
+      if (this.client || this.startPromise) {
+        return;
+      }
+      const pendingActivations = Array.from(this.activationTasks.values(), (t) =>
+        t.catch(() => {}),
+      );
+      const pendingProbes = Array.from(this.inflightProbes, (p) => p.catch(() => {}));
       const pendingNodes = Array.from(this.nodeDispatchQueues.values(), (e) =>
         e.chain.catch(() => {}),
       );
       const pendingOffline = this.offlineChain;
-      await Promise.all([...pendingNodes, pendingOffline.catch(() => {})]);
-      if (this.nodeDispatchQueues.size === 0 && this.offlineChain === pendingOffline) {
+      await Promise.all([
+        ...pendingActivations,
+        ...pendingProbes,
+        ...pendingNodes,
+        pendingOffline.catch(() => {}),
+      ]);
+      if (this.client || this.startPromise) {
+        return;
+      }
+      if (
+        this.activationTasks.size === 0 &&
+        this.inflightProbes.size === 0 &&
+        this.nodeDispatchQueues.size === 0 &&
+        this.offlineChain === pendingOffline
+      ) {
         break;
       }
     }

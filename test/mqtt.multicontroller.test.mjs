@@ -458,3 +458,278 @@ test("AUTH_RESET during sys.info triggers fresh handshake and recovers; failed r
     await broker.stop();
   }
 });
+
+test("stop() aborts in-flight start() immediately and cleared timeout does not kill restarted bridge", async () => {
+  const broker = new MiniMqttBroker();
+  const port = await broker.start();
+  const url = `mqtt://127.0.0.1:${port}`;
+  const agentClient = await connectAsync(url, { clientId: "fake-agent-restart" });
+  const agent = new FakeAgent(agentClient);
+  const hub = new ConsoleHub({ token: TOKEN });
+  const bridge = new MqttBridge(hub, url, {
+    prefix: PREFIX,
+    clientId: "bridge-restart-1",
+    controllerId: "c-restart1",
+  });
+
+  try {
+    await agent.start();
+    agent.publishStatus(true, true);
+
+    broker.holdConnack = true;
+    const t0 = Date.now();
+    const startP = bridge.start(350);
+    const startErrP = startP.then(
+      () => null,
+      (err) => err,
+    );
+
+    await waitFor(() => broker.connects.includes("bridge-restart-1"), 2000, 20);
+    await bridge.stop();
+    const err = await startErrP;
+    const elapsed = Date.now() - t0;
+
+    assert.ok(err instanceof Error, "in-flight start() must reject when stop() is called");
+    assert.match(err.message, /MQTT bridge stopped/);
+    assert.ok(elapsed < 300, `stop() should abort start() immediately, took ${elapsed}ms`);
+
+    // Restart the same bridge and wait past the old 350ms timeout: it must stay alive.
+    broker.holdConnack = false;
+    await bridge.start(5000);
+    await new Promise((r) => setTimeout(r, 450));
+
+    const node = await hub.waitForNode(NODE_ID, 5000);
+    assert.equal((await node.rpc("sys.ping", {})).active_tasks, 0);
+  } finally {
+    await bridge.stop().catch(() => {});
+    await hub.close().catch(() => {});
+    await endAsync(agentClient);
+    await broker.stop();
+  }
+});
+
+test("concurrent start() uses a single MQTT client and waits for subscription completion", async () => {
+  const broker = new MiniMqttBroker();
+  const port = await broker.start();
+  const url = `mqtt://127.0.0.1:${port}`;
+  const hub = new ConsoleHub({ token: TOKEN });
+  const bridge = new MqttBridge(hub, url, {
+    prefix: PREFIX,
+    clientId: "bridge-concurrent-1",
+    controllerId: "c-conc1",
+  });
+
+  try {
+    broker.holdSuback = true;
+    let settled1 = false;
+    let settled2 = false;
+    let settled3 = false;
+
+    const p1 = bridge.start(5000).then(() => {
+      settled1 = true;
+    });
+    const p2 = bridge.start(5000).then(() => {
+      settled2 = true;
+    });
+
+    await waitFor(
+      () => broker.subscribes.some((s) => s.clientId === "bridge-concurrent-1"),
+      3000,
+      20,
+    );
+
+    // A third start() called after client is created but before SUBACK must also wait.
+    const p3 = bridge.start(5000).then(() => {
+      settled3 = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(settled1, false);
+    assert.equal(settled2, false);
+    assert.equal(settled3, false);
+    assert.equal(
+      broker.connects.filter((id) => id === "bridge-concurrent-1").length,
+      1,
+      "concurrent start() must create only one MQTT client",
+    );
+
+    broker.holdSuback = false;
+    broker.releaseSubacks();
+    await Promise.all([p1, p2, p3]);
+    assert.equal(settled1, true);
+    assert.equal(settled2, true);
+    assert.equal(settled3, true);
+    assert.equal(broker.connects.filter((id) => id === "bridge-concurrent-1").length, 1);
+  } finally {
+    await bridge.stop().catch(() => {});
+    await hub.close().catch(() => {});
+    await broker.stop();
+  }
+});
+
+test("broker disconnect fails stale in-flight RPC immediately and reconnect sends single SUBSCRIBE", async () => {
+  const broker = new MiniMqttBroker();
+  const port = await broker.start();
+  const url = `mqtt://127.0.0.1:${port}`;
+  const agentClient = await connectAsync(url, { clientId: "fake-agent-reconn" });
+  const agent = new FakeAgent(agentClient);
+  const hub = new ConsoleHub({ token: TOKEN });
+  const bridge = new MqttBridge(hub, url, {
+    prefix: PREFIX,
+    clientId: "bridge-reconn-1",
+    controllerId: "c-reconn1",
+  });
+
+  try {
+    await agent.start();
+    await bridge.start(5000);
+    agent.publishStatus(true, true);
+
+    const node = await hub.waitForNode(NODE_ID, 5000);
+    assert.equal(
+      broker.subscribes.filter((s) => s.clientId === "bridge-reconn-1").length,
+      1,
+    );
+
+    // Keep an RPC in flight on the current MQTT session.
+    agent.dropPings = true;
+    const pingsBefore = agent.pingCount;
+    const rpcStartedAt = Date.now();
+    const inflightRpc = node.rpc("sys.ping", {}, { timeoutMs: 10_000 });
+    const inflightErrP = inflightRpc.then(
+      () => null,
+      (err) => err,
+    );
+    await waitFor(() => agent.pingCount > pingsBefore, 3000, 20);
+
+    // Drop the broker connection abruptly; stale RPC must fail immediately rather than hanging 10s.
+    agent.dropPings = false;
+    const initsBeforeDrop = agent.authInits.get("c-reconn1") ?? 0;
+    assert.equal(broker.dropClient("bridge-reconn-1"), 1);
+
+    const rpcErr = await inflightErrP;
+    const failElapsed = Date.now() - rpcStartedAt;
+    assert.ok(rpcErr instanceof Error, "stale RPC must reject on broker disconnect");
+    assert.match(rpcErr.message, /MQTT broker disconnected/);
+    assert.ok(failElapsed < 3000, `stale RPC failed too slowly (${failElapsed}ms)`);
+
+    // Wait for automatic reconnect and fresh handshake, then verify single SUBSCRIBE per connect.
+    await waitFor(() => (agent.authInits.get("c-reconn1") ?? 0) > initsBeforeDrop, 6000, 50);
+    await waitFor(async () => {
+      try {
+        await node.rpc("sys.ping", {}, { timeoutMs: 500 });
+        return true;
+      } catch {
+        return false;
+      }
+    }, 6000, 50);
+
+    const bridgeSubs = broker.subscribes.filter((s) => s.clientId === "bridge-reconn-1");
+    assert.equal(
+      bridgeSubs.length,
+      2,
+      `expected 2 SUBSCRIBE packets (initial + single reconnect), got ${bridgeSubs.length}`,
+    );
+  } finally {
+    await bridge.stop().catch(() => {});
+    await hub.close().catch(() => {});
+    await endAsync(agentClient);
+    await broker.stop();
+  }
+});
+
+test("stop() awaits in-flight liveness probe quickly and ignores post-stop close events", async () => {
+  const broker = new MiniMqttBroker();
+  const port = await broker.start();
+  const url = `mqtt://127.0.0.1:${port}`;
+  const agentClient = await connectAsync(url, { clientId: "fake-agent-probe-stop" });
+  const agent = new FakeAgent(agentClient);
+  const hub = new ConsoleHub({ token: TOKEN });
+  const bridge = new MqttBridge(hub, url, {
+    prefix: PREFIX,
+    clientId: "bridge-probe-stop",
+    controllerId: "c-pstop1",
+  });
+
+  try {
+    await agent.start();
+    await bridge.start(5000);
+    agent.publishStatus(true, true);
+    await hub.waitForNode(NODE_ID, 5000);
+
+    // Trigger a liveness probe whose sys.ping is dropped (would otherwise wait 5s).
+    agent.dropPings = true;
+    const pingsBefore = agent.pingCount;
+    agent.publishStatus(false);
+    await waitFor(() => agent.pingCount > pingsBefore, 3000, 20);
+    assert.equal(bridge.activeProbes.size, 1);
+
+    const stopStart = Date.now();
+    await bridge.stop();
+    const stopElapsed = Date.now() - stopStart;
+
+    assert.ok(stopElapsed < 2000, `stop() should not wait for probe timeout (${stopElapsed}ms)`);
+    assert.equal(bridge.activeProbes.size, 0);
+    assert.equal(bridge.inflightProbes.size, 0);
+
+    // Wait briefly for any trailing close/offline events from mqtt.js: markAllOffline must not re-enter.
+    const epochAfterStop = bridge.connectionEpoch;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(bridge.brokerOffline, false);
+    assert.equal(bridge.connectionEpoch, epochAfterStop);
+  } finally {
+    await bridge.stop().catch(() => {});
+    await hub.close().catch(() => {});
+    await endAsync(agentClient);
+    await broker.stop();
+  }
+});
+
+test("concurrent start() failure rejects all callers, resets state, and allows subsequent start()", async () => {
+  const broker = new MiniMqttBroker();
+  const port = await broker.start();
+  const url = `mqtt://127.0.0.1:${port}`;
+  const agentClient = await connectAsync(url, { clientId: "fake-agent-conc-fail" });
+  const agent = new FakeAgent(agentClient);
+  const hub = new ConsoleHub({ token: TOKEN });
+  const bridge = new MqttBridge(hub, url, {
+    prefix: PREFIX,
+    clientId: "bridge-conc-fail-1",
+    controllerId: "c-cfail1",
+  });
+
+  try {
+    await agent.start();
+    agent.publishStatus(true, true);
+
+    broker.holdConnack = true;
+    const p1 = bridge.start(200).then(
+      () => null,
+      (err) => err,
+    );
+    const p2 = bridge.start(200).then(
+      () => null,
+      (err) => err,
+    );
+
+    const [err1, err2] = await Promise.all([p1, p2]);
+    assert.ok(err1 instanceof Error, "first concurrent start() must reject");
+    assert.ok(err2 instanceof Error, "second concurrent start() must reject");
+    assert.equal(bridge.started, false);
+    assert.equal(bridge.client, undefined);
+    assert.equal(bridge.startPromise, undefined);
+
+    broker.holdConnack = false;
+    broker.releaseConnacks();
+    await bridge.start(5000);
+    assert.equal(bridge.started, true);
+
+    const node = await hub.waitForNode(NODE_ID, 5000);
+    assert.equal((await node.rpc("sys.ping", {})).active_tasks, 0);
+  } finally {
+    await bridge.stop().catch(() => {});
+    await hub.close().catch(() => {});
+    await endAsync(agentClient);
+    await broker.stop();
+  }
+});

@@ -136,7 +136,12 @@ export class DirectHttpTransport {
   private encryptReqBody(body: Buffer, reqNonce: string): Buffer {
     if (!this.encrypt || body.length === 0) return body;
     const { key, nonce } = deriveHttpReqKey(this.getToken(), reqNonce, "");
-    return chacha20Xor(key, nonce, body);
+    try {
+      return chacha20Xor(key, nonce, body);
+    } finally {
+      key.fill(0);
+      nonce.fill(0);
+    }
   }
 
   private decryptRespBody(body: Buffer, reqNonce: string, respNonce: string | null, op: string): Buffer {
@@ -145,7 +150,12 @@ export class DirectHttpTransport {
       throw new OpsletError(ErrorCode.UNAUTHORIZED, "missing HTTP response nonce", op);
     }
     const { key, nonce } = deriveHttpRespKey(this.getToken(), reqNonce, respNonce, "");
-    return chacha20Xor(key, nonce, body);
+    try {
+      return chacha20Xor(key, nonce, body);
+    } finally {
+      key.fill(0);
+      nonce.fill(0);
+    }
   }
 
   private signHttpReqHeaders(
@@ -584,7 +594,6 @@ export class DirectHttpTransport {
       let wireSha = segSha;
       let txCipher: ChaCha20Stream | undefined;
       if (this.encrypt && segLen > 0) {
-        const { key, nonce } = deriveHttpReqKey(this.getToken(), reqNonce, "");
         if (!computeEncryptedSha) {
           throw new OpsletError(
             ErrorCode.INTERNAL_ERROR,
@@ -592,8 +601,14 @@ export class DirectHttpTransport {
             "file.put",
           );
         }
-        wireSha = await computeEncryptedSha(new ChaCha20Stream(key, nonce));
-        txCipher = new ChaCha20Stream(key, nonce);
+        const { key, nonce } = deriveHttpReqKey(this.getToken(), reqNonce, "");
+        try {
+          wireSha = await computeEncryptedSha(new ChaCha20Stream(key, nonce));
+          txCipher = new ChaCha20Stream(key, nonce);
+        } finally {
+          key.fill(0);
+          nonce.fill(0);
+        }
       }
       const signed = this.signHttpReqHeaders("PUT", url, wireSha, reqNonce);
       const reqHeaders: Record<string, string> = {
@@ -1490,7 +1505,12 @@ export class DirectHttpTransport {
             headerCheck.respNonce,
             "",
           );
-          rxCipher = new ChaCha20Stream(key, nonce);
+          try {
+            rxCipher = new ChaCha20Stream(key, nonce);
+          } finally {
+            key.fill(0);
+            nonce.fill(0);
+          }
         }
         let received = 0;
 

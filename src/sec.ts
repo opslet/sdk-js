@@ -80,6 +80,12 @@ export function ctEqual(a: Buffer | Uint8Array | string, b: Buffer | Uint8Array 
   return crypto.timingSafeEqual(ba, bb);
 }
 
+function zeroBuffer(buf: Buffer | null | undefined): void {
+  if (buf && buf.length > 0) {
+    buf.fill(0);
+  }
+}
+
 export function hkdfExtract(salt: Buffer, ikm: Buffer): Buffer {
   const s = salt.length > 0 ? salt : Buffer.alloc(32, 0);
   return hmacSha256(s, ikm);
@@ -89,18 +95,34 @@ export function hkdfExpand(prk: Buffer, info: Buffer, length: number): Buffer {
   if (length < 0 || length > 255 * 32) {
     throw new Error("invalid HKDF output length");
   }
+  const out = Buffer.allocUnsafe(length);
   const chunks: Buffer[] = [];
   let produced = 0;
   let t: Buffer = Buffer.alloc(0);
   let counter = 1;
-  while (produced < length) {
-    const input = Buffer.concat([t, info, Buffer.from([counter])]);
-    t = hmacSha256(prk, input);
-    chunks.push(t);
-    produced += t.length;
-    counter += 1;
+  try {
+    while (produced < length) {
+      const input = Buffer.concat([t, info, Buffer.from([counter])]);
+      try {
+        t = hmacSha256(prk, input);
+      } finally {
+        input.fill(0);
+      }
+      chunks.push(t);
+      const copyLen = Math.min(t.length, length - produced);
+      t.copy(out, produced, 0, copyLen);
+      produced += copyLen;
+      counter += 1;
+    }
+    return out;
+  } catch (err) {
+    out.fill(0);
+    throw err;
+  } finally {
+    for (const c of chunks) {
+      c.fill(0);
+    }
   }
-  return Buffer.concat(chunks, produced).subarray(0, length);
 }
 
 export class ChaCha20Stream {
@@ -121,7 +143,11 @@ export class ChaCha20Stream {
     const iv16 = Buffer.allocUnsafe(16);
     iv16.writeUInt32LE(initialCounter >>> 0, 0);
     nonce12.copy(iv16, 4);
-    this.cipher = crypto.createCipheriv("chacha20", key, iv16);
+    try {
+      this.cipher = crypto.createCipheriv("chacha20", key, iv16);
+    } finally {
+      iv16.fill(0);
+    }
     this.maxBytes = (0x100000000 - initialCounter) * 64;
   }
 
@@ -202,21 +228,32 @@ export function deriveSessionKeys(
   if (nonceInit.length !== SEC_NONCE_SIZE || nonceResp.length !== SEC_NONCE_SIZE) {
     throw new Error("invalid handshake nonce length");
   }
-  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
+  const skIsCopy = typeof sk === "string";
+  const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
   if (skBytes.length === 0) {
     throw new Error("empty secret key");
   }
-  const prk = hkdfExtract(Buffer.concat([nonceInit, nonceResp]), skBytes);
-  const label = encrypt ? "opslet-sec-v1-aead" : "opslet-sec-v1";
-  const info = Buffer.from(`${label}|${channelId}`, "utf8");
-  const okm = hkdfExpand(prk, info, 72);
-  let sid = okm.readBigUInt64BE(0);
-  if (sid === 0n) sid = 1n;
-  return {
-    sid,
-    kC2a: Buffer.from(okm.subarray(8, 40)),
-    kA2c: Buffer.from(okm.subarray(40, 72)),
-  };
+  const salt = Buffer.concat([nonceInit, nonceResp]);
+  let prk: Buffer | undefined;
+  let okm: Buffer | undefined;
+  try {
+    prk = hkdfExtract(salt, skBytes);
+    const label = encrypt ? "opslet-sec-v1-aead" : "opslet-sec-v1";
+    const info = Buffer.from(`${label}|${channelId}`, "utf8");
+    okm = hkdfExpand(prk, info, 72);
+    let sid = okm.readBigUInt64BE(0);
+    if (sid === 0n) sid = 1n;
+    return {
+      sid,
+      kC2a: Buffer.from(okm.subarray(8, 40)),
+      kA2c: Buffer.from(okm.subarray(40, 72)),
+    };
+  } finally {
+    salt.fill(0);
+    zeroBuffer(prk);
+    zeroBuffer(okm);
+    if (skIsCopy) skBytes.fill(0);
+  }
 }
 
 export function deriveHttpReqKey(
@@ -227,18 +264,28 @@ export function deriveHttpReqKey(
   if (!isLowerHex(reqNonceHex, 32)) {
     throw new Error("invalid reqNonceHex: expected 32 lowercase hex chars");
   }
-  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
+  const skIsCopy = typeof sk === "string";
+  const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
   if (skBytes.length === 0) {
     throw new Error("empty secret key");
   }
   const salt = Buffer.from(reqNonceHex, "hex");
-  const prk = hkdfExtract(salt, skBytes);
-  const info = Buffer.from(`opslet-http-enc-req-v1|${nodeId}`, "utf8");
-  const okm = hkdfExpand(prk, info, 44);
-  return {
-    key: Buffer.from(okm.subarray(0, 32)),
-    nonce: Buffer.from(okm.subarray(32, 44)),
-  };
+  let prk: Buffer | undefined;
+  let okm: Buffer | undefined;
+  try {
+    prk = hkdfExtract(salt, skBytes);
+    const info = Buffer.from(`opslet-http-enc-req-v1|${nodeId}`, "utf8");
+    okm = hkdfExpand(prk, info, 44);
+    return {
+      key: Buffer.from(okm.subarray(0, 32)),
+      nonce: Buffer.from(okm.subarray(32, 44)),
+    };
+  } finally {
+    salt.fill(0);
+    zeroBuffer(prk);
+    zeroBuffer(okm);
+    if (skIsCopy) skBytes.fill(0);
+  }
 }
 
 export function deriveHttpRespKey(
@@ -250,18 +297,32 @@ export function deriveHttpRespKey(
   if (!isLowerHex(reqNonceHex, 32) || !isLowerHex(respNonceHex, 32)) {
     throw new Error("invalid HTTP nonce hex: expected 32 lowercase hex chars");
   }
-  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
+  const skIsCopy = typeof sk === "string";
+  const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
   if (skBytes.length === 0) {
     throw new Error("empty secret key");
   }
-  const salt = Buffer.concat([Buffer.from(reqNonceHex, "hex"), Buffer.from(respNonceHex, "hex")]);
-  const prk = hkdfExtract(salt, skBytes);
-  const info = Buffer.from(`opslet-http-enc-resp-v1|${nodeId}`, "utf8");
-  const okm = hkdfExpand(prk, info, 44);
-  return {
-    key: Buffer.from(okm.subarray(0, 32)),
-    nonce: Buffer.from(okm.subarray(32, 44)),
-  };
+  const reqNonceBuf = Buffer.from(reqNonceHex, "hex");
+  const respNonceBuf = Buffer.from(respNonceHex, "hex");
+  const salt = Buffer.concat([reqNonceBuf, respNonceBuf]);
+  let prk: Buffer | undefined;
+  let okm: Buffer | undefined;
+  try {
+    prk = hkdfExtract(salt, skBytes);
+    const info = Buffer.from(`opslet-http-enc-resp-v1|${nodeId}`, "utf8");
+    okm = hkdfExpand(prk, info, 44);
+    return {
+      key: Buffer.from(okm.subarray(0, 32)),
+      nonce: Buffer.from(okm.subarray(32, 44)),
+    };
+  } finally {
+    reqNonceBuf.fill(0);
+    respNonceBuf.fill(0);
+    salt.fill(0);
+    zeroBuffer(prk);
+    zeroBuffer(okm);
+    if (skIsCopy) skBytes.fill(0);
+  }
 }
 
 export function isValidNodeId(id: string): boolean {
@@ -378,7 +439,12 @@ export function parseAuthSig(hdrVal: string | null | undefined): string | null {
 }
 
 export function genNonceHex(): string {
-  return crypto.randomBytes(SEC_NONCE_SIZE).toString("hex");
+  const buf = crypto.randomBytes(SEC_NONCE_SIZE);
+  try {
+    return buf.toString("hex");
+  } finally {
+    buf.fill(0);
+  }
 }
 
 // =========================================================================
@@ -402,43 +468,48 @@ export function signHttpReq(
   contentSha256Hex: string,
   encrypt = false,
 ): string {
-  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
-  if (skBytes.length === 0) {
-    throw new Error("sk must be non-empty");
+  const skIsCopy = typeof sk === "string";
+  const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
+  try {
+    if (skBytes.length === 0) {
+      throw new Error("sk must be non-empty");
+    }
+    if (!method) {
+      throw new Error("method must be non-empty");
+    }
+    if (!path) {
+      throw new Error("path must be non-empty");
+    }
+    assertCanonicalField("method", method);
+    assertCanonicalField("path", path);
+    assertCanonicalField("rawQuery", rawQuery);
+    assertCanonicalField("nodeId", nodeId);
+    if (!Number.isFinite(reqTs) || reqTs < 0 || !Number.isSafeInteger(Math.trunc(reqTs))) {
+      throw new Error("invalid reqTs");
+    }
+    if (!isLowerHex(reqNonceHex, 32)) {
+      throw new Error("invalid reqNonceHex: expected 32 lowercase hex chars");
+    }
+    if (!isLowerHex(contentSha256Hex, 64)) {
+      throw new Error("invalid contentSha256Hex: expected 64 lowercase hex chars");
+    }
+    const canonical = Buffer.from(
+      [
+        encrypt ? "opslet-http-req-enc-v1" : "opslet-http-req-v1",
+        method.toUpperCase(),
+        path,
+        rawQuery,
+        nodeId,
+        String(Math.trunc(reqTs)),
+        reqNonceHex,
+        contentSha256Hex,
+      ].join("\n"),
+      "utf8",
+    );
+    return hmacSha256(skBytes, canonical).toString("hex");
+  } finally {
+    if (skIsCopy) skBytes.fill(0);
   }
-  if (!method) {
-    throw new Error("method must be non-empty");
-  }
-  if (!path) {
-    throw new Error("path must be non-empty");
-  }
-  assertCanonicalField("method", method);
-  assertCanonicalField("path", path);
-  assertCanonicalField("rawQuery", rawQuery);
-  assertCanonicalField("nodeId", nodeId);
-  if (!Number.isFinite(reqTs) || reqTs < 0 || !Number.isSafeInteger(Math.trunc(reqTs))) {
-    throw new Error("invalid reqTs");
-  }
-  if (!isLowerHex(reqNonceHex, 32)) {
-    throw new Error("invalid reqNonceHex: expected 32 lowercase hex chars");
-  }
-  if (!isLowerHex(contentSha256Hex, 64)) {
-    throw new Error("invalid contentSha256Hex: expected 64 lowercase hex chars");
-  }
-  const canonical = Buffer.from(
-    [
-      encrypt ? "opslet-http-req-enc-v1" : "opslet-http-req-v1",
-      method.toUpperCase(),
-      path,
-      rawQuery,
-      nodeId,
-      String(Math.trunc(reqTs)),
-      reqNonceHex,
-      contentSha256Hex,
-    ].join("\n"),
-    "utf8",
-  );
-  return hmacSha256(skBytes, canonical).toString("hex");
 }
 
 export function signHttpResp(
@@ -454,51 +525,56 @@ export function signHttpResp(
   contentSha256Hex: string,
   encrypt = false,
 ): string {
-  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
-  if (skBytes.length === 0) {
-    throw new Error("sk must be non-empty");
+  const skIsCopy = typeof sk === "string";
+  const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
+  try {
+    if (skBytes.length === 0) {
+      throw new Error("sk must be non-empty");
+    }
+    if (!Number.isInteger(httpStatus) || httpStatus < 100 || httpStatus > 999) {
+      throw new Error("httpStatus must be an integer between 100 and 999");
+    }
+    if (!method) {
+      throw new Error("method must be non-empty");
+    }
+    if (!path) {
+      throw new Error("path must be non-empty");
+    }
+    assertCanonicalField("method", method);
+    assertCanonicalField("path", path);
+    assertCanonicalField("rawQuery", rawQuery);
+    assertCanonicalField("nodeId", nodeId);
+    if (!isLowerHex(reqNonceHex, 32)) {
+      throw new Error("invalid reqNonceHex: expected 32 lowercase hex chars");
+    }
+    if (!Number.isFinite(respTs) || respTs < 0 || !Number.isSafeInteger(Math.trunc(respTs))) {
+      throw new Error("invalid respTs");
+    }
+    if (!isLowerHex(respNonceHex, 32)) {
+      throw new Error("invalid respNonceHex: expected 32 lowercase hex chars");
+    }
+    if (!isLowerHex(contentSha256Hex, 64)) {
+      throw new Error("invalid contentSha256Hex: expected 64 lowercase hex chars");
+    }
+    const canonical = Buffer.from(
+      [
+        encrypt ? "opslet-http-resp-enc-v1" : "opslet-http-resp-v1",
+        String(Math.trunc(httpStatus)),
+        method.toUpperCase(),
+        path,
+        rawQuery,
+        nodeId,
+        reqNonceHex,
+        String(Math.trunc(respTs)),
+        respNonceHex,
+        contentSha256Hex,
+      ].join("\n"),
+      "utf8",
+    );
+    return hmacSha256(skBytes, canonical).toString("hex");
+  } finally {
+    if (skIsCopy) skBytes.fill(0);
   }
-  if (!Number.isInteger(httpStatus) || httpStatus < 100 || httpStatus > 999) {
-    throw new Error("httpStatus must be an integer between 100 and 999");
-  }
-  if (!method) {
-    throw new Error("method must be non-empty");
-  }
-  if (!path) {
-    throw new Error("path must be non-empty");
-  }
-  assertCanonicalField("method", method);
-  assertCanonicalField("path", path);
-  assertCanonicalField("rawQuery", rawQuery);
-  assertCanonicalField("nodeId", nodeId);
-  if (!isLowerHex(reqNonceHex, 32)) {
-    throw new Error("invalid reqNonceHex: expected 32 lowercase hex chars");
-  }
-  if (!Number.isFinite(respTs) || respTs < 0 || !Number.isSafeInteger(Math.trunc(respTs))) {
-    throw new Error("invalid respTs");
-  }
-  if (!isLowerHex(respNonceHex, 32)) {
-    throw new Error("invalid respNonceHex: expected 32 lowercase hex chars");
-  }
-  if (!isLowerHex(contentSha256Hex, 64)) {
-    throw new Error("invalid contentSha256Hex: expected 64 lowercase hex chars");
-  }
-  const canonical = Buffer.from(
-    [
-      encrypt ? "opslet-http-resp-enc-v1" : "opslet-http-resp-v1",
-      String(Math.trunc(httpStatus)),
-      method.toUpperCase(),
-      path,
-      rawQuery,
-      nodeId,
-      reqNonceHex,
-      String(Math.trunc(respTs)),
-      respNonceHex,
-      contentSha256Hex,
-    ].join("\n"),
-    "utf8",
-  );
-  return hmacSha256(skBytes, canonical).toString("hex");
 }
 
 export interface HttpReqContext {
@@ -603,6 +679,7 @@ export class HttpNonceCache {
     entries: Map<string, NonceEntry>,
     victimKey: string,
     victimEntry: NonceEntry,
+    now: number,
   ): void {
     entries.delete(victimKey);
     this.totalEntries--;
@@ -612,7 +689,7 @@ export class HttpNonceCache {
 
     const newFloor = victimEntry.reqTsMs + 1;
     const existing = this.floors.get(victimScope);
-    if (existing) {
+    if (existing && existing.floorExpiresMs > now) {
       if (newFloor > existing.minReqTsMs) {
         existing.minReqTsMs = newFloor;
       }
@@ -679,7 +756,7 @@ export class HttpNonceCache {
       ) {
         return false;
       }
-      this.evictEntryAndUpdateFloor(scopeKey, entries, oldest.key, oldest.entry);
+      this.evictEntryAndUpdateFloor(scopeKey, entries, oldest.key, oldest.entry, now);
       entries = this.scopes.get(scopeKey);
     }
 
@@ -722,7 +799,7 @@ export class HttpNonceCache {
         if (!bestScope || !bestEntries || !bestVictim) {
           return false;
         }
-        this.evictEntryAndUpdateFloor(bestScope, bestEntries, bestVictim.key, bestVictim.entry);
+        this.evictEntryAndUpdateFloor(bestScope, bestEntries, bestVictim.key, bestVictim.entry, now);
         entries = this.scopes.get(scopeKey);
       }
     }
@@ -1117,8 +1194,13 @@ export function sealRecordAead(
   hdr[3] = flags & 0xff;
   hdr.writeBigUInt64BE(sid, 4);
   hdr.writeBigUInt64BE(seq, 12);
-  const { ciphertext, tag } = aeadSeal(key, makeAeadNonce(seq), buildAeadAad(aad, hdr), plaintext);
-  return Buffer.concat([hdr, ciphertext, tag]);
+  const nonce = makeAeadNonce(seq);
+  try {
+    const { ciphertext, tag } = aeadSeal(key, nonce, buildAeadAad(aad, hdr), plaintext);
+    return Buffer.concat([hdr, ciphertext, tag]);
+  } finally {
+    nonce.fill(0);
+  }
 }
 
 export function openRecordAead(data: Buffer, key: Buffer, aad: string | Buffer): Buffer | null {
@@ -1128,7 +1210,12 @@ export function openRecordAead(data: Buffer, key: Buffer, aad: string | Buffer):
   const seq = data.readBigUInt64BE(12);
   const ct = data.subarray(SEC_HDR_SIZE, data.length - SEC_MAC_SIZE);
   const tag = data.subarray(data.length - SEC_MAC_SIZE);
-  return aeadOpen(key, makeAeadNonce(seq), buildAeadAad(aad, hdr), ct, tag);
+  const nonce = makeAeadNonce(seq);
+  try {
+    return aeadOpen(key, nonce, buildAeadAad(aad, hdr), ct, tag);
+  } finally {
+    nonce.fill(0);
+  }
 }
 
 export function sealMqttStatus(
@@ -1137,42 +1224,54 @@ export function sealMqttStatus(
   plaintext: Buffer | Uint8Array | string,
   salt?: Buffer,
 ): Buffer {
-  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
-  if (skBytes.length === 0) {
-    throw new Error("sk must be non-empty");
+  const skIsCopy = typeof sk === "string";
+  const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
+  const saltIsOwned = salt === undefined;
+  let statusSalt: Buffer | undefined;
+  let prk: Buffer | undefined;
+  let okm: Buffer | undefined;
+  try {
+    if (skBytes.length === 0) {
+      throw new Error("sk must be non-empty");
+    }
+    if (!fullStatusTopic) {
+      throw new Error("fullStatusTopic must be non-empty");
+    }
+    const ptBuf = typeof plaintext === "string" ? Buffer.from(plaintext, "utf8") : Buffer.from(plaintext);
+    if (ptBuf.length === 0) {
+      throw new Error("MQTT status plaintext must be non-empty");
+    }
+    if (SEC_OVERHEAD + ptBuf.length > SEC_STATUS_MAX_SIZE) {
+      throw new Error("MQTT status payload exceeds maximum size");
+    }
+    statusSalt = salt ?? crypto.randomBytes(SEC_NONCE_SIZE);
+    if (statusSalt.length !== SEC_NONCE_SIZE) {
+      throw new Error("status salt must be 16 bytes");
+    }
+    prk = hkdfExtract(statusSalt, skBytes);
+    const info = Buffer.from(`opslet-mqtt-status-v1-aead|${fullStatusTopic}`, "utf8");
+    okm = hkdfExpand(prk, info, 44);
+    const kStatus = okm.subarray(0, 32);
+    const nonce12 = okm.subarray(32, 44);
+    const hdr = Buffer.allocUnsafe(SEC_HDR_SIZE);
+    hdr[0] = 0x4f;
+    hdr[1] = 0x53;
+    hdr[2] = SEC_VER_ALG_AEAD;
+    hdr[3] = RecType.STATUS;
+    statusSalt.copy(hdr, 4);
+    const { ciphertext, tag } = aeadSeal(
+      kStatus,
+      nonce12,
+      buildAeadAad(`mqtt:status:${fullStatusTopic}`, hdr),
+      ptBuf,
+    );
+    return Buffer.concat([hdr, ciphertext, tag]);
+  } finally {
+    zeroBuffer(prk);
+    zeroBuffer(okm);
+    if (saltIsOwned) zeroBuffer(statusSalt);
+    if (skIsCopy) skBytes.fill(0);
   }
-  if (!fullStatusTopic) {
-    throw new Error("fullStatusTopic must be non-empty");
-  }
-  const ptBuf = typeof plaintext === "string" ? Buffer.from(plaintext, "utf8") : Buffer.from(plaintext);
-  if (ptBuf.length === 0) {
-    throw new Error("MQTT status plaintext must be non-empty");
-  }
-  if (SEC_OVERHEAD + ptBuf.length > SEC_STATUS_MAX_SIZE) {
-    throw new Error("MQTT status payload exceeds maximum size");
-  }
-  const statusSalt = salt ?? crypto.randomBytes(SEC_NONCE_SIZE);
-  if (statusSalt.length !== SEC_NONCE_SIZE) {
-    throw new Error("status salt must be 16 bytes");
-  }
-  const prk = hkdfExtract(statusSalt, skBytes);
-  const info = Buffer.from(`opslet-mqtt-status-v1-aead|${fullStatusTopic}`, "utf8");
-  const okm = hkdfExpand(prk, info, 44);
-  const kStatus = okm.subarray(0, 32);
-  const nonce12 = okm.subarray(32, 44);
-  const hdr = Buffer.allocUnsafe(SEC_HDR_SIZE);
-  hdr[0] = 0x4f;
-  hdr[1] = 0x53;
-  hdr[2] = SEC_VER_ALG_AEAD;
-  hdr[3] = RecType.STATUS;
-  statusSalt.copy(hdr, 4);
-  const { ciphertext, tag } = aeadSeal(
-    kStatus,
-    nonce12,
-    buildAeadAad(`mqtt:status:${fullStatusTopic}`, hdr),
-    ptBuf,
-  );
-  return Buffer.concat([hdr, ciphertext, tag]);
 }
 
 export function openMqttStatus(
@@ -1191,18 +1290,27 @@ export function openMqttStatus(
   ) {
     return null;
   }
-  const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
+  const skIsCopy = typeof sk === "string";
+  const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
   if (skBytes.length === 0) return null;
   const hdr = pkt.subarray(0, SEC_HDR_SIZE);
   const statusSalt = pkt.subarray(4, SEC_HDR_SIZE);
-  const prk = hkdfExtract(statusSalt, skBytes);
-  const info = Buffer.from(`opslet-mqtt-status-v1-aead|${fullStatusTopic}`, "utf8");
-  const okm = hkdfExpand(prk, info, 44);
-  const kStatus = okm.subarray(0, 32);
-  const nonce12 = okm.subarray(32, 44);
-  const ct = pkt.subarray(SEC_HDR_SIZE, pkt.length - SEC_MAC_SIZE);
-  const tag = pkt.subarray(pkt.length - SEC_MAC_SIZE);
-  return aeadOpen(kStatus, nonce12, buildAeadAad(`mqtt:status:${fullStatusTopic}`, hdr), ct, tag);
+  let prk: Buffer | undefined;
+  let okm: Buffer | undefined;
+  try {
+    prk = hkdfExtract(statusSalt, skBytes);
+    const info = Buffer.from(`opslet-mqtt-status-v1-aead|${fullStatusTopic}`, "utf8");
+    okm = hkdfExpand(prk, info, 44);
+    const kStatus = okm.subarray(0, 32);
+    const nonce12 = okm.subarray(32, 44);
+    const ct = pkt.subarray(SEC_HDR_SIZE, pkt.length - SEC_MAC_SIZE);
+    const tag = pkt.subarray(pkt.length - SEC_MAC_SIZE);
+    return aeadOpen(kStatus, nonce12, buildAeadAad(`mqtt:status:${fullStatusTopic}`, hdr), ct, tag);
+  } finally {
+    zeroBuffer(prk);
+    zeroBuffer(okm);
+    if (skIsCopy) skBytes.fill(0);
+  }
 }
 
 interface SessionKeys {
@@ -1211,6 +1319,12 @@ interface SessionKeys {
   kA2c: Buffer;
   txSeq: bigint;
   rxWin: ReplayWindow;
+}
+
+function zeroSessionKeys(keys: SessionKeys | null | undefined): void {
+  if (!keys) return;
+  zeroBuffer(keys.kC2a);
+  zeroBuffer(keys.kA2c);
 }
 
 const MAX_PENDING_SLOTS = 4;
@@ -1261,9 +1375,39 @@ export class SecSession {
     if (this.seenInitNonces.length < MAX_SEEN_INIT_NONCES) {
       this.seenInitNonces.push(copy);
     } else {
+      zeroBuffer(this.seenInitNonces[this.seenInitNext]);
       this.seenInitNonces[this.seenInitNext] = copy;
     }
     this.seenInitNext = (this.seenInitNext + 1) % MAX_SEEN_INIT_NONCES;
+  }
+
+  private clearPrev(): void {
+    zeroSessionKeys(this.prev);
+    this.prev = null;
+    this.prevExpiresMs = 0;
+  }
+
+  private clearPendingSlots(exclude?: PendingSlot): void {
+    for (const slot of this.pendingSlots) {
+      if (slot === exclude) continue;
+      zeroSessionKeys(slot.keys);
+      zeroBuffer(slot.nonceInit);
+    }
+    this.pendingSlots = [];
+  }
+
+  private pruneExpiredPendingSlots(now: number): void {
+    if (this.pendingSlots.length === 0) return;
+    const kept: PendingSlot[] = [];
+    for (const slot of this.pendingSlots) {
+      if (slot.expiresMs > now) {
+        kept.push(slot);
+      } else {
+        zeroSessionKeys(slot.keys);
+        zeroBuffer(slot.nonceInit);
+      }
+    }
+    this.pendingSlots = kept;
   }
 
   get isReady(): boolean {
@@ -1276,16 +1420,16 @@ export class SecSession {
 
   hasLivePending(nowMs?: number): boolean {
     const now = nowMs ?? monoMs();
-    this.pendingSlots = this.pendingSlots.filter((p) => p.expiresMs > now);
+    this.pruneExpiredPendingSlots(now);
     return this.pendingSlots.length > 0;
   }
 
   reset(): void {
-    this.active = null;
-    this.activeNonceInit = null;
-    this.prev = null;
-    this.prevExpiresMs = 0;
-    this.pendingSlots = [];
+    this.clearActive();
+    this.clearPendingSlots();
+    for (const nonce of this.seenInitNonces) {
+      zeroBuffer(nonce);
+    }
     this.seenInitNonces = [];
     this.seenInitNext = 0;
     this.cancelHandshake();
@@ -1296,10 +1440,11 @@ export class SecSession {
    * without disturbing handshake or agent-side replay/pending state.
    */
   clearActive(): void {
+    zeroSessionKeys(this.active);
     this.active = null;
+    zeroBuffer(this.activeNonceInit);
     this.activeNonceInit = null;
-    this.prev = null;
-    this.prevExpiresMs = 0;
+    this.clearPrev();
   }
 
   /**
@@ -1308,6 +1453,7 @@ export class SecSession {
    */
   cancelHandshake(): void {
     this.hsInFlight = false;
+    zeroBuffer(this.hsNonceInit);
     this.hsNonceInit = Buffer.alloc(0);
     this.hsStartedMs = 0;
   }
@@ -1318,34 +1464,51 @@ export class SecSession {
    * session" and re-running the handshake.
    */
   verifyReset(sk: string | Buffer, rxAad: string, pkt: Buffer): boolean {
-    const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
-    if (skBytes.length === 0 || !this.active) return false;
-    const rec = peekRecord(pkt);
-    if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_RESET || rec.seq !== 0n) return false;
-    if (rec.sid === 0n || rec.sid !== this.active.sid) return false;
-    if (rec.payload.length !== SEC_NONCE_SIZE) return false;
-    return verifyRecordMac(pkt, skBytes, rxAad);
+    const skIsCopy = typeof sk === "string";
+    const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
+    try {
+      if (skBytes.length === 0 || !this.active) return false;
+      const rec = peekRecord(pkt);
+      if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_RESET || rec.seq !== 0n) return false;
+      if (rec.sid === 0n || rec.sid !== this.active.sid) return false;
+      if (rec.payload.length !== SEC_NONCE_SIZE) return false;
+      return verifyRecordMac(pkt, skBytes, rxAad);
+    } finally {
+      if (skIsCopy) skBytes.fill(0);
+    }
   }
 
   buildInit(sk: string | Buffer, txAad: string, nodeId = "", nowMs?: number): Buffer {
-    const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
-    if (skBytes.length === 0) {
-      throw new Error("sk must be non-empty");
+    const skIsCopy = typeof sk === "string";
+    const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
+    let nonceInit: Buffer | undefined;
+    let payload: Buffer | undefined;
+    let storedNonce = false;
+    try {
+      if (skBytes.length === 0) {
+        throw new Error("sk must be non-empty");
+      }
+      if (nodeId && !isValidNodeId(nodeId)) {
+        throw new Error("invalid node_id");
+      }
+      const nidBytes = Buffer.from(nodeId, "utf8");
+      if (nidBytes.length > SEC_MAX_NODE_ID_LEN) {
+        throw new Error("node_id too long");
+      }
+      nonceInit = crypto.randomBytes(SEC_NONCE_SIZE);
+      payload = Buffer.concat([nonceInit, Buffer.from([nidBytes.length]), nidBytes]);
+      const pkt = sealRecord(RecType.AUTH_INIT, 0n, 0n, skBytes, txAad, payload, this.expectedVerAlg);
+      zeroBuffer(this.hsNonceInit);
+      this.hsInFlight = true;
+      this.hsNonceInit = nonceInit;
+      storedNonce = true;
+      this.hsStartedMs = nowMs ?? monoMs();
+      return pkt;
+    } finally {
+      zeroBuffer(payload);
+      if (!storedNonce) zeroBuffer(nonceInit);
+      if (skIsCopy) skBytes.fill(0);
     }
-    if (nodeId && !isValidNodeId(nodeId)) {
-      throw new Error("invalid node_id");
-    }
-    const nidBytes = Buffer.from(nodeId, "utf8");
-    if (nidBytes.length > SEC_MAX_NODE_ID_LEN) {
-      throw new Error("node_id too long");
-    }
-    const nonceInit = crypto.randomBytes(SEC_NONCE_SIZE);
-    const payload = Buffer.concat([nonceInit, Buffer.from([nidBytes.length]), nidBytes]);
-    const pkt = sealRecord(RecType.AUTH_INIT, 0n, 0n, skBytes, txAad, payload, this.expectedVerAlg);
-    this.hsInFlight = true;
-    this.hsNonceInit = nonceInit;
-    this.hsStartedMs = nowMs ?? monoMs();
-    return pkt;
   }
 
   static parseInitNodeId(pkt: Buffer): string | null {
@@ -1371,98 +1534,123 @@ export class SecSession {
     pkt: Buffer,
     opts: { expectedNodeId?: string; activateIfIdle?: boolean; nowMs?: number } = {},
   ): { respPkt: Buffer; nodeId: string } | null {
-    const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
-    if (skBytes.length === 0) return null;
-    const rec = peekRecord(pkt);
-    if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_INIT || rec.sid !== 0n || rec.seq !== 0n) {
-      return null;
-    }
-    if (rec.payload.length < SEC_NONCE_SIZE + 1) return null;
-    const nidLen = rec.payload[SEC_NONCE_SIZE];
-    if (nidLen > SEC_MAX_NODE_ID_LEN || rec.payload.length !== SEC_NONCE_SIZE + 1 + nidLen) {
-      return null;
-    }
-    const nid = nidLen > 0 ? rec.payload.subarray(SEC_NONCE_SIZE + 1).toString("utf8") : "";
-    if (nidLen > 0 && !isValidNodeId(nid)) return null;
-    if (opts.expectedNodeId && nid !== opts.expectedNodeId) return null;
-    if (!verifyRecordMac(pkt, skBytes, rxAad)) return null;
-
-    const now = opts.nowMs ?? monoMs();
-    const nonceInit = Buffer.from(rec.payload.subarray(0, SEC_NONCE_SIZE));
-    this.pendingSlots = this.pendingSlots.filter((p) => p.expiresMs > now);
-    if (
-      this.active &&
-      this.activeNonceInit &&
-      crypto.timingSafeEqual(this.activeNonceInit, nonceInit)
-    ) {
-      return null;
-    }
-    if (this.hasSeenInitNonce(nonceInit)) {
-      return null;
-    }
-    for (const p of this.pendingSlots) {
-      if (crypto.timingSafeEqual(p.nonceInit, nonceInit)) {
+    const skIsCopy = typeof sk === "string";
+    const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
+    let nonceInit: Buffer | undefined;
+    let nonceResp: Buffer | undefined;
+    let respPayload: Buffer | undefined;
+    let derivedKeys: SessionKeys | undefined;
+    let storedNonceInit = false;
+    let storedNextKeys = false;
+    try {
+      if (skBytes.length === 0) return null;
+      const rec = peekRecord(pkt);
+      if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_INIT || rec.sid !== 0n || rec.seq !== 0n) {
         return null;
       }
-    }
+      if (rec.payload.length < SEC_NONCE_SIZE + 1) return null;
+      const nidLen = rec.payload[SEC_NONCE_SIZE];
+      if (nidLen > SEC_MAX_NODE_ID_LEN || rec.payload.length !== SEC_NONCE_SIZE + 1 + nidLen) {
+        return null;
+      }
+      const nid = nidLen > 0 ? rec.payload.subarray(SEC_NONCE_SIZE + 1).toString("utf8") : "";
+      if (nidLen > 0 && !isValidNodeId(nid)) return null;
+      if (opts.expectedNodeId && nid !== opts.expectedNodeId) return null;
+      if (!verifyRecordMac(pkt, skBytes, rxAad)) return null;
 
-    const activateNow = Boolean(opts.activateIfIdle && this.active === null);
-    let evictIdx = -1;
-    if (!activateNow && this.pendingSlots.length >= MAX_PENDING_SLOTS) {
-      let oldestIdx = 0;
-      for (let i = 1; i < this.pendingSlots.length; i += 1) {
-        if (this.pendingSlots[i].expiresMs < this.pendingSlots[oldestIdx].expiresMs) {
-          oldestIdx = i;
+      const now = opts.nowMs ?? monoMs();
+      nonceInit = Buffer.from(rec.payload.subarray(0, SEC_NONCE_SIZE));
+      this.pruneExpiredPendingSlots(now);
+      if (
+        this.active &&
+        this.activeNonceInit &&
+        crypto.timingSafeEqual(this.activeNonceInit, nonceInit)
+      ) {
+        return null;
+      }
+      if (this.hasSeenInitNonce(nonceInit)) {
+        return null;
+      }
+      for (const p of this.pendingSlots) {
+        if (crypto.timingSafeEqual(p.nonceInit, nonceInit)) {
+          return null;
         }
       }
-      if (this.pendingSlots[oldestIdx].expiresMs > now + (PENDING_TTL_MS - PENDING_MIN_HOLD_MS)) {
-        return null;
-      }
-      evictIdx = oldestIdx;
-    }
 
-    const nonceResp = crypto.randomBytes(SEC_NONCE_SIZE);
-    const { sid, kC2a, kA2c } = deriveSessionKeys(
-      skBytes,
-      nonceInit,
-      nonceResp,
-      channelId,
-      this.encrypt,
-    );
-    const respPkt = sealRecord(
-      RecType.AUTH_RESP,
-      sid,
-      0n,
-      skBytes,
-      txAad,
-      Buffer.concat([nonceInit, nonceResp]),
-      this.expectedVerAlg,
-    );
-    const nextKeys: SessionKeys = {
-      sid,
-      kC2a,
-      kA2c,
-      txSeq: 0n,
-      rxWin: new ReplayWindow(),
-    };
-    this.recordSeenInitNonce(nonceInit);
-    if (activateNow) {
-      this.active = nextKeys;
-      this.activeNonceInit = nonceInit;
-      this.pendingSlots = [];
-    } else {
-      const nextSlot: PendingSlot = {
-        keys: nextKeys,
-        expiresMs: now + PENDING_TTL_MS,
-        nonceInit,
-      };
-      if (evictIdx >= 0) {
-        this.pendingSlots[evictIdx] = nextSlot;
-      } else {
-        this.pendingSlots.push(nextSlot);
+      const activateNow = Boolean(opts.activateIfIdle && this.active === null);
+      let evictIdx = -1;
+      if (!activateNow && this.pendingSlots.length >= MAX_PENDING_SLOTS) {
+        let oldestIdx = 0;
+        for (let i = 1; i < this.pendingSlots.length; i += 1) {
+          if (this.pendingSlots[i].expiresMs < this.pendingSlots[oldestIdx].expiresMs) {
+            oldestIdx = i;
+          }
+        }
+        if (this.pendingSlots[oldestIdx].expiresMs > now + (PENDING_TTL_MS - PENDING_MIN_HOLD_MS)) {
+          return null;
+        }
+        evictIdx = oldestIdx;
       }
+
+      nonceResp = crypto.randomBytes(SEC_NONCE_SIZE);
+      const { sid, kC2a, kA2c } = deriveSessionKeys(
+        skBytes,
+        nonceInit,
+        nonceResp,
+        channelId,
+        this.encrypt,
+      );
+      const nextKeys: SessionKeys = {
+        sid,
+        kC2a,
+        kA2c,
+        txSeq: 0n,
+        rxWin: new ReplayWindow(),
+      };
+      derivedKeys = nextKeys;
+      respPayload = Buffer.concat([nonceInit, nonceResp]);
+      const respPkt = sealRecord(
+        RecType.AUTH_RESP,
+        sid,
+        0n,
+        skBytes,
+        txAad,
+        respPayload,
+        this.expectedVerAlg,
+      );
+      this.recordSeenInitNonce(nonceInit);
+      if (activateNow) {
+        zeroBuffer(this.activeNonceInit);
+        this.active = nextKeys;
+        this.activeNonceInit = nonceInit;
+        storedNextKeys = true;
+        storedNonceInit = true;
+        this.clearPendingSlots();
+      } else {
+        const nextSlot: PendingSlot = {
+          keys: nextKeys,
+          expiresMs: now + PENDING_TTL_MS,
+          nonceInit,
+        };
+        if (evictIdx >= 0) {
+          const evicted = this.pendingSlots[evictIdx];
+          zeroSessionKeys(evicted.keys);
+          zeroBuffer(evicted.nonceInit);
+          this.pendingSlots[evictIdx] = nextSlot;
+        } else {
+          this.pendingSlots.push(nextSlot);
+        }
+        storedNextKeys = true;
+        storedNonceInit = true;
+      }
+      return { respPkt, nodeId: nid };
+    } finally {
+      zeroBuffer(nonceResp);
+      zeroBuffer(respPayload);
+      if (!storedNonceInit) zeroBuffer(nonceInit);
+      if (!storedNextKeys) zeroSessionKeys(derivedKeys);
+      if (skIsCopy) skBytes.fill(0);
     }
-    return { respPkt, nodeId: nid };
   }
 
   handleResp(
@@ -1473,60 +1661,85 @@ export class SecSession {
     nowMs?: number,
   ): boolean {
     if (!this.hsInFlight) return false;
-    const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
-    if (skBytes.length === 0) return false;
-    const rec = peekRecord(pkt);
-    if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_RESP || rec.sid === 0n || rec.seq !== 0n) {
-      return false;
-    }
-    if (rec.payload.length !== SEC_NONCE_SIZE * 2) return false;
-    if (!verifyRecordMac(pkt, skBytes, rxAad)) return false;
+    const skIsCopy = typeof sk === "string";
+    const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
+    let nonceInitCopy: Buffer | undefined;
+    let nonceRespCopy: Buffer | undefined;
+    let derived: { sid: bigint; kC2a: Buffer; kA2c: Buffer } | undefined;
+    let activated = false;
+    try {
+      if (skBytes.length === 0) return false;
+      const rec = peekRecord(pkt);
+      if (!rec || rec.verAlg !== this.expectedVerAlg || rec.flags !== RecType.AUTH_RESP || rec.sid === 0n || rec.seq !== 0n) {
+        return false;
+      }
+      if (rec.payload.length !== SEC_NONCE_SIZE * 2) return false;
+      if (!verifyRecordMac(pkt, skBytes, rxAad)) return false;
 
-    const nonceInit = rec.payload.subarray(0, SEC_NONCE_SIZE);
-    const nonceResp = rec.payload.subarray(SEC_NONCE_SIZE);
-    if (nonceInit.length !== this.hsNonceInit.length || !crypto.timingSafeEqual(nonceInit, this.hsNonceInit)) {
-      return false;
+      const nonceInit = rec.payload.subarray(0, SEC_NONCE_SIZE);
+      const nonceResp = rec.payload.subarray(SEC_NONCE_SIZE);
+      if (nonceInit.length !== this.hsNonceInit.length || !crypto.timingSafeEqual(nonceInit, this.hsNonceInit)) {
+        return false;
+      }
+      nonceInitCopy = Buffer.from(nonceInit);
+      nonceRespCopy = Buffer.from(nonceResp);
+      derived = deriveSessionKeys(
+        skBytes,
+        nonceInitCopy,
+        nonceRespCopy,
+        channelId,
+        this.encrypt,
+      );
+      if (derived.sid !== rec.sid) return false;
+      this.clearPrev();
+      if (this.active) {
+        this.prev = this.active;
+        this.prevExpiresMs = (nowMs ?? monoMs()) + PENDING_TTL_MS;
+      }
+      zeroBuffer(this.activeNonceInit);
+      this.active = {
+        sid: derived.sid,
+        kC2a: derived.kC2a,
+        kA2c: derived.kA2c,
+        txSeq: 0n,
+        rxWin: new ReplayWindow(),
+      };
+      this.activeNonceInit = nonceInitCopy;
+      activated = true;
+      this.clearPendingSlots();
+      this.cancelHandshake();
+      return true;
+    } finally {
+      zeroBuffer(nonceRespCopy);
+      if (!activated) {
+        zeroBuffer(nonceInitCopy);
+        if (derived) {
+          zeroBuffer(derived.kC2a);
+          zeroBuffer(derived.kA2c);
+        }
+      }
+      if (skIsCopy) skBytes.fill(0);
     }
-    const { sid, kC2a, kA2c } = deriveSessionKeys(
-      skBytes,
-      Buffer.from(nonceInit),
-      Buffer.from(nonceResp),
-      channelId,
-      this.encrypt,
-    );
-    if (sid !== rec.sid) return false;
-    if (this.active) {
-      this.prev = this.active;
-      this.prevExpiresMs = (nowMs ?? monoMs()) + PENDING_TTL_MS;
-    } else {
-      this.prev = null;
-      this.prevExpiresMs = 0;
-    }
-    this.active = {
-      sid,
-      kC2a,
-      kA2c,
-      txSeq: 0n,
-      rxWin: new ReplayWindow(),
-    };
-    this.activeNonceInit = Buffer.from(nonceInit);
-    this.pendingSlots = [];
-    this.hsInFlight = false;
-    this.hsNonceInit = Buffer.alloc(0);
-    return true;
   }
 
   static buildReset(sk: string | Buffer, txAad: string, unknownSid: bigint, encrypt = false): Buffer {
-    const skBytes = typeof sk === "string" ? Buffer.from(sk, "utf8") : sk;
-    if (skBytes.length === 0) {
-      throw new Error("sk must be non-empty");
+    const skIsCopy = typeof sk === "string";
+    const skBytes = skIsCopy ? Buffer.from(sk, "utf8") : sk;
+    let nonce: Buffer | undefined;
+    try {
+      if (skBytes.length === 0) {
+        throw new Error("sk must be non-empty");
+      }
+      if (unknownSid <= 0n || unknownSid > U64_MAX) {
+        throw new Error("unknownSid must be a non-zero uint64");
+      }
+      nonce = crypto.randomBytes(SEC_NONCE_SIZE);
+      const verAlg = encrypt ? SEC_VER_ALG_AEAD : SEC_VER_ALG;
+      return sealRecord(RecType.AUTH_RESET, unknownSid, 0n, skBytes, txAad, nonce, verAlg);
+    } finally {
+      zeroBuffer(nonce);
+      if (skIsCopy) skBytes.fill(0);
     }
-    if (unknownSid <= 0n || unknownSid > U64_MAX) {
-      throw new Error("unknownSid must be a non-zero uint64");
-    }
-    const nonce = crypto.randomBytes(SEC_NONCE_SIZE);
-    const verAlg = encrypt ? SEC_VER_ALG_AEAD : SEC_VER_ALG;
-    return sealRecord(RecType.AUTH_RESET, unknownSid, 0n, skBytes, txAad, nonce, verAlg);
   }
 
   wrapData(recType: RecType, txAad: string, payload: Buffer): { pkt: Buffer; needRekey: boolean } {
@@ -1576,12 +1789,9 @@ export class SecSession {
     }
 
     const now = nowMs ?? monoMs();
-    if (this.pendingSlots.length > 0) {
-      this.pendingSlots = this.pendingSlots.filter((p) => p.expiresMs > now);
-    }
+    this.pruneExpiredPendingSlots(now);
     if (this.prev && this.prevExpiresMs <= now) {
-      this.prev = null;
-      this.prevExpiresMs = 0;
+      this.clearPrev();
     }
 
     const openSlot = (rxKey: Buffer): Buffer | null => {
@@ -1602,16 +1812,15 @@ export class SecSession {
           return { status: "err", flags: 0, payload: Buffer.alloc(0), sid: rec.sid };
         }
         slot.keys.rxWin.accept(rec.seq);
+        this.clearPrev();
         if (this.active) {
           this.prev = this.active;
           this.prevExpiresMs = now + PENDING_TTL_MS;
-        } else {
-          this.prev = null;
-          this.prevExpiresMs = 0;
         }
+        zeroBuffer(this.activeNonceInit);
         this.active = slot.keys;
         this.activeNonceInit = slot.nonceInit;
-        this.pendingSlots = [];
+        this.clearPendingSlots(slot);
         return { status: "ok", flags: rec.flags, payload: pt, sid: rec.sid };
       }
     }

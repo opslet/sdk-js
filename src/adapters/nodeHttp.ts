@@ -108,7 +108,12 @@ function sendJson(
   if (reqCtx && reqCtx.encrypt && plain.length > 0) {
     respNonce = genNonceHex();
     const { key, nonce } = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
-    wireBody = chacha20Xor(key, nonce, plain);
+    try {
+      wireBody = chacha20Xor(key, nonce, plain);
+    } finally {
+      key.fill(0);
+      nonce.fill(0);
+    }
     contentType = "application/octet-stream";
   }
   res.writeHead(status, {
@@ -136,7 +141,12 @@ function sendErr(
   if (reqCtx && reqCtx.encrypt && plain.length > 0) {
     respNonce = genNonceHex();
     const { key, nonce } = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
-    wireBody = chacha20Xor(key, nonce, plain);
+    try {
+      wireBody = chacha20Xor(key, nonce, plain);
+    } finally {
+      key.fill(0);
+      nonce.fill(0);
+    }
     contentType = "application/octet-stream";
   }
   const headers: Record<string, string> = {
@@ -394,7 +404,12 @@ export function attachToServer(
       }
       if (reqCtx.encrypt && preReadBody.length > 0) {
         const { key, nonce } = deriveHttpReqKey(reqCtx.sk, reqCtx.reqNonce, reqCtx.nodeId);
-        preReadBody = chacha20Xor(key, nonce, preReadBody);
+        try {
+          preReadBody = chacha20Xor(key, nonce, preReadBody);
+        } finally {
+          key.fill(0);
+          nonce.fill(0);
+        }
       }
     }
 
@@ -501,6 +516,8 @@ export function attachToServer(
         return;
       }
 
+      let respKey: Buffer | undefined;
+      let respIv: Buffer | undefined;
       try {
         staged.onActivity?.();
         const freshPre = await staged.checkSourceFresh();
@@ -565,8 +582,6 @@ export function attachToServer(
         let bufferedChunk: Buffer | undefined;
         let chunkSha: string;
         let respNonce: string | undefined;
-        let respKey: Buffer | undefined;
-        let respIv: Buffer | undefined;
         if (reqCtx.encrypt) {
           respNonce = genNonceHex();
           const derived = deriveHttpRespKey(reqCtx.sk, reqCtx.reqNonce, respNonce, reqCtx.nodeId);
@@ -673,6 +688,8 @@ export function attachToServer(
           }
         }
       } finally {
+        respKey?.fill(0);
+        respIv?.fill(0);
         await staged.releaseDownload();
       }
       return;
@@ -1128,6 +1145,10 @@ export function attachToServer(
         if (session && token) {
           void hub.unregisterWsConnection(session, token);
         }
+        void sendChain.catch(() => {}).finally(() => {
+          sec?.reset();
+          sec = undefined;
+        });
       });
     };
     ws.on("close", onEnd);

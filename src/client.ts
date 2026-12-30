@@ -322,86 +322,91 @@ export class DirectClient {
 
   private async performWsHandshake(ws: WebSocket): Promise<SecSession> {
     const sec = new SecSession({ isAgent: false, encrypt: this.encrypt });
-    const initPkt = sec.buildInit(this.secretToken, "ws-dir:c2a", "");
-    const hsTimeoutMs = Math.min(this.timeoutMs, HANDSHAKE_TIMEOUT_MS);
+    try {
+      const initPkt = sec.buildInit(this.secretToken, "ws-dir:c2a", "");
+      const hsTimeoutMs = Math.min(this.timeoutMs, HANDSHAKE_TIMEOUT_MS);
 
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const doneOk = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve();
-      };
-      const doneErr = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      };
-      const onMessage = (data: RawData, isBinary: boolean) => {
-        if (!isBinary) {
-          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "WS handshake rejected non-binary frame"));
-          return;
-        }
-        const buf = rawDataToBuffer(data);
-        if (
-          buf.length >= SEC_OVERHEAD &&
-          buf[0] === 0x4f &&
-          buf[1] === 0x53 &&
-          buf[2] !== sec.expectedVerAlg
-        ) {
-          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "encryption mode mismatch"));
-          return;
-        }
-        if (!sec.handleResp(this.secretToken, "ws-dir:a2c", "ws-dir", buf)) {
-          doneErr(
-            new OpsletError(
-              ErrorCode.UNAUTHORIZED,
-              "unauthorized (check token and encrypt mode)",
-            ),
-          );
-          return;
-        }
-        doneOk();
-      };
-      const onClose = (code: number) => {
-        if (code === 4401) {
-          doneErr(
-            new OpsletError(
-              ErrorCode.UNAUTHORIZED,
-              "unauthorized (check token and encrypt mode)",
-            ),
-          );
-        } else {
-          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake closed (${code})`));
-        }
-      };
-      const onError = (err: Error) => {
-        doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake error: ${err.message}`));
-      };
-      const timer = setTimeout(() => {
-        doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "WS handshake timed out"));
-      }, hsTimeoutMs);
-      const cleanup = () => {
-        clearTimeout(timer);
-        ws.off("message", onMessage);
-        ws.off("close", onClose);
-        ws.off("error", onError);
-      };
-      ws.on("message", onMessage);
-      ws.once("close", onClose);
-      ws.once("error", onError);
-      ws.send(initPkt, { binary: true }, (err) => {
-        if (err) {
-          doneErr(
-            new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake send failed: ${err.message}`),
-          );
-        }
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const doneOk = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const doneErr = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+        const onMessage = (data: RawData, isBinary: boolean) => {
+          if (!isBinary) {
+            doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "WS handshake rejected non-binary frame"));
+            return;
+          }
+          const buf = rawDataToBuffer(data);
+          if (
+            buf.length >= SEC_OVERHEAD &&
+            buf[0] === 0x4f &&
+            buf[1] === 0x53 &&
+            buf[2] !== sec.expectedVerAlg
+          ) {
+            doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "encryption mode mismatch"));
+            return;
+          }
+          if (!sec.handleResp(this.secretToken, "ws-dir:a2c", "ws-dir", buf)) {
+            doneErr(
+              new OpsletError(
+                ErrorCode.UNAUTHORIZED,
+                "unauthorized (check token and encrypt mode)",
+              ),
+            );
+            return;
+          }
+          doneOk();
+        };
+        const onClose = (code: number) => {
+          if (code === 4401) {
+            doneErr(
+              new OpsletError(
+                ErrorCode.UNAUTHORIZED,
+                "unauthorized (check token and encrypt mode)",
+              ),
+            );
+          } else {
+            doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake closed (${code})`));
+          }
+        };
+        const onError = (err: Error) => {
+          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake error: ${err.message}`));
+        };
+        const timer = setTimeout(() => {
+          doneErr(new OpsletError(ErrorCode.UNAUTHORIZED, "WS handshake timed out"));
+        }, hsTimeoutMs);
+        const cleanup = () => {
+          clearTimeout(timer);
+          ws.off("message", onMessage);
+          ws.off("close", onClose);
+          ws.off("error", onError);
+        };
+        ws.on("message", onMessage);
+        ws.once("close", onClose);
+        ws.once("error", onError);
+        ws.send(initPkt, { binary: true }, (err) => {
+          if (err) {
+            doneErr(
+              new OpsletError(ErrorCode.UNAUTHORIZED, `WS handshake send failed: ${err.message}`),
+            );
+          }
+        });
       });
-    });
 
-    return sec;
+      return sec;
+    } catch (err) {
+      sec.reset();
+      throw err;
+    }
   }
 
   async connect(): Promise<void> {
@@ -490,10 +495,12 @@ export class DirectClient {
           throw hsErr;
         }
         if (this.connectGen !== gen) {
+          sec.reset();
           ws.on("error", () => {});
           ws.terminate();
           throw new OpsletError(ErrorCode.INTERNAL_ERROR, "client closed");
         }
+        this.wsSec?.reset();
         this.ws = ws;
         this.wsSec = sec;
         this.activeTransportMode = "ws";
@@ -556,7 +563,7 @@ export class DirectClient {
             this.wsSec.hsInFlight &&
             monoMs() - this.wsSec.hsStartedMs >= HANDSHAKE_TIMEOUT_MS
           ) {
-            this.wsSec.hsInFlight = false;
+            this.wsSec.cancelHandshake();
           }
           if (rec && rec.flags === RecType.AUTH_RESP && this.wsSec.hsInFlight) {
             if (!this.wsSec.handleResp(this.secretToken, "ws-dir:a2c", "ws-dir", buf)) {
@@ -609,6 +616,7 @@ export class DirectClient {
       if (this.ws !== ws) return;
       this.stopWsKeepalive();
       this.ws = undefined;
+      this.wsSec?.reset();
       this.wsSec = undefined;
       if (this.activeTransportMode === "ws") {
         this.activeTransportMode = undefined;
@@ -623,6 +631,7 @@ export class DirectClient {
       if (this.ws !== ws) return;
       this.stopWsKeepalive();
       this.ws = undefined;
+      this.wsSec?.reset();
       this.wsSec = undefined;
       if (this.activeTransportMode === "ws") {
         this.activeTransportMode = undefined;
@@ -640,6 +649,7 @@ export class DirectClient {
     this.stopWsKeepalive();
     const sock = this.ws;
     this.ws = undefined;
+    this.wsSec?.reset();
     this.wsSec = undefined;
     this.activeTransportMode = undefined;
     this.httpTransport.close();
@@ -688,7 +698,7 @@ export class DirectClient {
     }
     const now = monoMs();
     if (wsSec.hsInFlight && now - wsSec.hsStartedMs >= HANDSHAKE_TIMEOUT_MS) {
-      wsSec.hsInFlight = false;
+      wsSec.cancelHandshake();
     }
     if (wsSec.hsInFlight) {
       return;
@@ -699,7 +709,7 @@ export class DirectClient {
         ws.send(initPkt, { binary: true }, (err) => (err ? reject(err) : resolve()));
       });
     } catch {
-      wsSec.hsInFlight = false;
+      wsSec.cancelHandshake();
     }
   }
 

@@ -312,10 +312,28 @@ export class MqttBridge {
   // Activation state machine
   // ------------------------------------------------------------------
 
+  private deleteNodeSec(nodeId: string): void {
+    const sec = this.nodeSec.get(nodeId);
+    if (sec) {
+      sec.reset();
+      this.nodeSec.delete(nodeId);
+    }
+  }
+
+  private clearAllNodeSec(): void {
+    for (const sec of this.nodeSec.values()) {
+      sec.reset();
+    }
+    this.nodeSec.clear();
+  }
+
   private ensureSecSession(nodeId: string, encrypt: boolean): SecSession {
     const existing = this.nodeSec.get(nodeId);
     if (existing && existing.encrypt === encrypt) return existing;
-    if (!existing && this.nodeSec.size >= MAX_RATE_LIMIT_ENTRIES) {
+    if (existing) {
+      existing.reset();
+      this.nodeSec.delete(nodeId);
+    } else if (this.nodeSec.size >= MAX_RATE_LIMIT_ENTRIES) {
       const now = monoMs();
       for (const [nid, sec] of Array.from(this.nodeSec.entries())) {
         if (
@@ -324,6 +342,7 @@ export class MqttBridge {
           !sec.hasLivePending(now) &&
           !this.activationTasks.has(nid)
         ) {
+          sec.reset();
           this.nodeSec.delete(nid);
         }
       }
@@ -403,11 +422,11 @@ export class MqttBridge {
       if (!succeeded && epoch === this.connectionEpoch && !this.pendingReactivation.has(nodeId)) {
         const curSec = this.nodeSec.get(nodeId);
         if (curSec && !curSec.isReady && !curSec.hsInFlight && !curSec.hasLivePending()) {
-          this.nodeSec.delete(nodeId);
+          this.deleteNodeSec(nodeId);
         }
         if (this.registeredNodes.has(nodeId) && (!curSec || !curSec.isReady)) {
           this.registeredNodes.delete(nodeId);
-          this.nodeSec.delete(nodeId);
+          this.deleteNodeSec(nodeId);
           this.cancelLivenessProbe(nodeId);
           this.pendingOfflineNodes.add(nodeId);
           try {
@@ -701,7 +720,7 @@ export class MqttBridge {
           return;
         }
         this.registeredNodes.delete(nodeId);
-        this.nodeSec.delete(nodeId);
+        this.deleteNodeSec(nodeId);
         this.cancelDelayedProbe(nodeId);
         const sawOnline = this.onlineDuringProbe.delete(nodeId);
         this.pendingOfflineNodes.add(nodeId);
@@ -842,7 +861,7 @@ export class MqttBridge {
         this.pendingOfflineNodes.add(nid);
       }
       this.registeredNodes.clear();
-      this.nodeSec.clear();
+      this.clearAllNodeSec();
       this.lastResetMs.clear();
       this.lastProbeMs.clear();
       this.activeProbes.clear();
@@ -1211,7 +1230,7 @@ export class MqttBridge {
     const nodes = new Set([...this.registeredNodes, ...this.pendingOfflineNodes]);
     this.registeredNodes.clear();
     this.pendingOfflineNodes.clear();
-    this.nodeSec.clear();
+    this.clearAllNodeSec();
     this.lastResetMs.clear();
     this.lastProbeMs.clear();
     this.activeProbes.clear();

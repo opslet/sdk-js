@@ -2141,3 +2141,1424 @@ test("StreamMux tolerates multi-hop async rpc -> onReply -> flushEarly at full e
   assert.equal(mux.earlyFrames.has(86), false);
   assert.equal(mux.earlyEvents.has(86), false);
 });
+
+test("ConsoleHub async onNodeOnline RPC succeeds without deadlock over reverse HTTP and reverse WS, and tracks/isolates callbacks", async () => {
+  const warns = [];
+  const logger = {
+    warn: (msg, meta) => warns.push({ msg, meta }),
+  };
+  const hub = new ConsoleHub({ token: TOKEN, rpcTimeoutMs: 3000, logger });
+  const server = http.createServer();
+  const attached = attachToServer(server, hub, { prefix: "/v1/agent" });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  let wsClient;
+  try {
+    // 1. Reverse HTTP: async onNodeOnline directly awaits node.info()
+    let resolveHttpInfo;
+    let rejectHttpInfo;
+    const httpInfoDone = new Promise((res, rej) => {
+      resolveHttpInfo = res;
+      rejectHttpInfo = rej;
+    });
+    const offHttpOnline = hub.onNodeOnline(async (node) => {
+      if (node.nodeId !== "http-cb-node") return;
+      try {
+        resolveHttpInfo(await node.info());
+      } catch (err) {
+        rejectHttpInfo(err);
+      }
+    });
+
+    const waitHttpNode = hub.waitForNode("http-cb-node", 3000);
+    const pollBody = Buffer.from(JSON.stringify({ node: { node_id: "http-cb-node" } }), "utf8");
+    const pollRes = await fetch(`http://127.0.0.1:${port}/v1/agent/poll`, {
+      method: "POST",
+      headers: {
+        ...signedHeaders("POST", "/v1/agent/poll", "http-cb-node", pollBody),
+        "Content-Type": "application/json",
+      },
+      body: pollBody,
+    });
+    assert.equal(pollRes.status, 200);
+    const pollJson = await pollRes.json();
+    const httpNode = await waitHttpNode;
+    assert.equal(httpNode.nodeId, "http-cb-node");
+
+    const infoReq = pollJson.messages.find((m) => m.type === "req" && m.op === "sys.info");
+    assert.ok(infoReq, "expected sys.info RPC to be delivered without blocking /poll");
+
+    const replyBody = Buffer.from(
+      JSON.stringify({
+        node_id: "http-cb-node",
+        messages: [
+          makeRespOkEnvelope(infoReq.id, "sys.info", {
+            node_id: "http-cb-node",
+            hostname: "http-cb-host",
+          }),
+        ],
+      }),
+      "utf8",
+    );
+    const replyRes = await fetch(`http://127.0.0.1:${port}/v1/agent/reply`, {
+      method: "POST",
+      headers: {
+        ...signedHeaders("POST", "/v1/agent/reply", "http-cb-node", replyBody),
+        "Content-Type": "application/json",
+      },
+      body: replyBody,
+    });
+    assert.equal(replyRes.status, 200);
+    const httpInfo = await httpInfoDone;
+    assert.equal(httpInfo.hostname, "http-cb-host");
+    offHttpOnline();
+
+    // 2. Reverse WS: async onNodeOnline directly awaits node.info() inside serialized WS receive chain
+    let resolveWsInfo;
+    let rejectWsInfo;
+    const wsInfoDone = new Promise((res, rej) => {
+      resolveWsInfo = res;
+      rejectWsInfo = rej;
+    });
+    const offWsOnline = hub.onNodeOnline(async (node) => {
+      if (node.nodeId !== "ws-cb-node") return;
+      try {
+        resolveWsInfo(await node.info());
+      } catch (err) {
+        rejectWsInfo(err);
+      }
+    });
+    const offWsThrow = hub.onNodeOnline(async (node) => {
+      if (node.nodeId !== "ws-cb-node") return;
+      await Promise.resolve();
+      throw new Error("boom-online-async");
+    });
+
+    const waitWsNode = hub.waitForNode("ws-cb-node", 3000);
+    wsClient = new WebSocket(`ws://127.0.0.1:${port}/v1/agent/ws`, {
+      headers: { "X-Node-Id": "ws-cb-node" },
+    });
+    const agentSec = new sec.SecSession({ isAgent: true });
+    wsClient.once("open", () => {
+      wsClient.send(agentSec.buildInit(TOKEN, "ws-rev:a2c:ws-cb-node", "ws-cb-node"), {
+        binary: true,
+      });
+    });
+    wsClient.on("message", (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      if (!agentSec.isReady) {
+        if (agentSec.handleResp(TOKEN, "ws-rev:c2a:ws-cb-node", "ws-rev:ws-cb-node", buf)) {
+          const hello = Buffer.from(
+            serializeEnvelope(makeEventEnvelope("sys.hello", { node_id: "ws-cb-node" })),
+            "utf8",
+          );
+          wsClient.send(agentSec.wrapData(sec.RecType.DATA_CTRL, "ws-rev:a2c:ws-cb-node", hello).pkt, {
+            binary: true,
+          });
+        }
+        return;
+      }
+      const unwrapped = agentSec.unwrapData("ws-rev:c2a:ws-cb-node", buf);
+      if (unwrapped.status === "ok" && unwrapped.flags === sec.RecType.DATA_CTRL) {
+        const env = parseEnvelope(unwrapped.payload.toString("utf8"));
+        if (env.type === "req" && env.op === "sys.info") {
+          const resp = Buffer.from(
+            serializeEnvelope(
+              makeRespOkEnvelope(env.id, "sys.info", {
+                node_id: "ws-cb-node",
+                hostname: "ws-cb-host",
+              }),
+            ),
+            "utf8",
+          );
+          wsClient.send(agentSec.wrapData(sec.RecType.DATA_CTRL, "ws-rev:a2c:ws-cb-node", resp).pkt, {
+            binary: true,
+          });
+        }
+      }
+    });
+
+    const wsNode = await waitWsNode;
+    assert.equal(wsNode.nodeId, "ws-cb-node");
+    const wsInfo = await wsInfoDone;
+    assert.equal(wsInfo.hostname, "ws-cb-host");
+    // Wait a tick for the throwing async callback to settle and log
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      warns.some((w) => w.msg === "onNodeOnline callback threw" && w.meta?.error === "boom-online-async"),
+      true,
+    );
+    offWsOnline();
+    offWsThrow();
+
+    // 3. Blocking async onNodeOffline does not block removeNode or hub.close() and tracked tasks are cleared
+    let releaseOffline;
+    const offlineGate = new Promise((r) => {
+      releaseOffline = r;
+    });
+    hub.onNodeOffline(async () => {
+      await offlineGate;
+    });
+    const removed = await hub.removeNode("http-cb-node");
+    assert.equal(removed, true);
+    assert.equal(hub["pendingCallbackTasks"].size, 1);
+
+    await hub.close();
+    assert.equal(hub["pendingCallbackTasks"].size, 0);
+    releaseOffline();
+  } finally {
+    if (wsClient && wsClient.readyState <= WebSocket.OPEN) {
+      wsClient.close();
+    }
+    await hub.close();
+    await attached.detach();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test("ConsoleHub WS superseding, transport switch, and removeNode close old WS and reject stale wsToken traffic", async () => {
+  const hub = new ConsoleHub({ token: TOKEN, rpcTimeoutMs: 2000 });
+  const server = http.createServer();
+  const attached = attachToServer(server, hub, { prefix: "/v1/agent" });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  let ws1;
+  let ws2;
+  try {
+    // 1. Direct unit checks: superseding WS, stale token rejection, transport switch, and removeNode
+    const closeReasons = [];
+    const sent2 = [];
+    const reg1 = await hub.registerWsConnection(
+      "ws-dup-node",
+      async () => {},
+      async () => {},
+      {
+        authNodeId: "ws-dup-node",
+        closeWs: (reason) => {
+          closeReasons.push(["ws1", reason]);
+        },
+      },
+    );
+    assert.equal(
+      await hub.handleWsText(
+        reg1.session,
+        serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-dup-node", hostname: "host-1" }),
+        ),
+        reg1.token,
+      ),
+      true,
+    );
+    assert.equal(reg1.session.metadata.hostname, "host-1");
+
+    const reg2 = await hub.registerWsConnection(
+      "ws-dup-node",
+      async (text) => {
+        sent2.push(parseEnvelope(text));
+      },
+      async () => {},
+      {
+        authNodeId: "ws-dup-node",
+        closeWs: (reason) => {
+          closeReasons.push(["ws2", reason]);
+        },
+      },
+    );
+    assert.equal(reg2.session, reg1.session);
+    assert.equal(closeReasons.length, 1);
+    assert.equal(closeReasons[0][0], "ws1");
+
+    assert.equal(
+      await hub.handleWsText(
+        reg2.session,
+        serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-dup-node", hostname: "host-2" }),
+        ),
+        reg2.token,
+      ),
+      true,
+    );
+    assert.equal(reg2.session.metadata.hostname, "host-2");
+
+    // Start an RPC on WS2 and verify stale WS1 packets cannot poison metadata, mux, or RPCs
+    const node = hub.getNode("ws-dup-node");
+    const infoPromise = node.info();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sent2.length, 1);
+    const reqId = sent2[0].id;
+
+    assert.equal(
+      await hub.handleWsText(
+        reg1.session,
+        serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-dup-node", hostname: "stale-host" }),
+        ),
+        reg1.token,
+      ),
+      false,
+    );
+    assert.equal(
+      await hub.handleWsText(
+        reg1.session,
+        serializeEnvelope(makeRespOkEnvelope(reqId, "sys.info", { hostname: "poisoned" })),
+        reg1.token,
+      ),
+      false,
+    );
+    assert.equal(
+      await hub.handleWsBinary(
+        reg1.session,
+        encodeFrame({
+          kind: StreamKind.STDOUT,
+          flags: 0,
+          streamId: 901,
+          seq: 1,
+          payload: Buffer.from("stale-frame"),
+        }),
+        reg1.token,
+      ),
+      false,
+    );
+    assert.equal(await hub.ensureWsOnlineNotified(reg1.session, reg1.token), false);
+    assert.equal(reg2.session.metadata.hostname, "host-2");
+    assert.equal(reg2.session.earlyFrames.size, 0);
+
+    // Real WS2 reply still resolves the in-flight RPC cleanly
+    assert.equal(
+      await hub.handleWsText(
+        reg2.session,
+        serializeEnvelope(makeRespOkEnvelope(reqId, "sys.info", { hostname: "real-host-2" })),
+        reg2.token,
+      ),
+      true,
+    );
+    const infoRes = await infoPromise;
+    assert.equal(infoRes.hostname, "real-host-2");
+
+    // Transport switch WS -> HTTP closes WS2 and drops stale WS2 messages
+    await hub.handleHttpPoll("ws-dup-node", { node: { node_id: "ws-dup-node" } });
+    assert.equal(closeReasons.length, 2);
+    assert.equal(closeReasons[1][0], "ws2");
+    assert.equal(reg2.session.transportType, "http");
+    assert.equal(
+      await hub.handleWsText(
+        reg2.session,
+        serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-dup-node", hostname: "stale-after-http" }),
+        ),
+        reg2.token,
+      ),
+      false,
+    );
+    assert.equal(reg2.session.metadata.hostname, "host-2");
+
+    // removeNode closes active WS3 and prevents stale WS3 from marking session back online
+    const reg3 = await hub.registerWsConnection(
+      "ws-dup-node",
+      async () => {},
+      async () => {},
+      {
+        authNodeId: "ws-dup-node",
+        closeWs: (reason) => {
+          closeReasons.push(["ws3", reason]);
+        },
+      },
+    );
+    const removedHandle = hub.getNode("ws-dup-node");
+    assert.equal(await hub.removeNode("ws-dup-node"), true);
+    assert.equal(closeReasons.length, 3);
+    assert.equal(closeReasons[2][0], "ws3");
+    assert.equal(removedHandle.online, false);
+    assert.equal(
+      await hub.handleWsText(
+        reg3.session,
+        serializeEnvelope(makeEventEnvelope("sys.hello", { node_id: "ws-dup-node" })),
+        reg3.token,
+      ),
+      false,
+    );
+    assert.equal(removedHandle.online, false);
+
+    // 2. Real nodeHttp adapter WS: superseding connection and removeNode actively close the old socket
+    const openReverseWs = async (nodeId, hostname) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/agent/ws`, {
+        headers: { "X-Node-Id": nodeId },
+      });
+      const agentSec = new sec.SecSession({ isAgent: true });
+      const closedPromise = new Promise((resolve) => {
+        ws.once("close", (code, reason) => resolve({ code, reason: reason.toString("utf8") }));
+      });
+      let helloSent = false;
+      const ready = new Promise((resolve, reject) => {
+        ws.once("error", reject);
+        ws.once("open", () => {
+          ws.send(agentSec.buildInit(TOKEN, `ws-rev:a2c:${nodeId}`, nodeId), { binary: true });
+        });
+        ws.on("message", (data) => {
+          const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+          const rec = sec.peekRecord(buf);
+          if (rec && rec.flags === sec.RecType.AUTH_RESP) {
+            assert.equal(
+              agentSec.handleResp(TOKEN, `ws-rev:c2a:${nodeId}`, `ws-rev:${nodeId}`, buf),
+              true,
+            );
+            const hello = serializeEnvelope(
+              makeEventEnvelope("sys.hello", { node_id: nodeId, hostname }),
+            );
+            const { pkt } = agentSec.wrapData(
+              sec.RecType.DATA_CTRL,
+              `ws-rev:a2c:${nodeId}`,
+              Buffer.from(hello, "utf8"),
+            );
+            ws.send(pkt, { binary: true });
+            helloSent = true;
+            resolve();
+            return;
+          }
+          if (!helloSent) return;
+          const unwrapped = agentSec.unwrapData(`ws-rev:c2a:${nodeId}`, buf);
+          if (unwrapped.status === "ok" && unwrapped.flags === sec.RecType.DATA_CTRL) {
+            const env = parseEnvelope(unwrapped.payload.toString("utf8"));
+            if (env.type === "req" && env.op === "sys.info") {
+              const reply = serializeEnvelope(
+                makeRespOkEnvelope(env.id, "sys.info", { node_id: nodeId, hostname }),
+              );
+              const { pkt } = agentSec.wrapData(
+                sec.RecType.DATA_CTRL,
+                `ws-rev:a2c:${nodeId}`,
+                Buffer.from(reply, "utf8"),
+              );
+              ws.send(pkt, { binary: true });
+            }
+          }
+        });
+      });
+      await ready;
+      return { ws, closedPromise };
+    };
+
+    const waitLive = hub.waitForNode("ws-live-node", 3000);
+    const conn1 = await openReverseWs("ws-live-node", "live-1");
+    ws1 = conn1.ws;
+    const liveNode = await waitLive;
+    assert.equal((await liveNode.info()).hostname, "live-1");
+
+    const conn2 = await openReverseWs("ws-live-node", "live-2");
+    ws2 = conn2.ws;
+    const ws1Closed = await Promise.race([
+      conn1.closedPromise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("ws1 was not closed on supersede")), 2000)),
+    ]);
+    assert.equal(ws1Closed.code, 1000);
+    assert.equal(liveNode.online, true);
+    assert.equal((await liveNode.info()).hostname, "live-2");
+
+    assert.equal(await hub.removeNode("ws-live-node"), true);
+    const ws2Closed = await Promise.race([
+      conn2.closedPromise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("ws2 was not closed on removeNode")), 2000)),
+    ]);
+    assert.equal(ws2Closed.code, 1000);
+    assert.equal(liveNode.online, false);
+  } finally {
+    if (ws1 && ws1.readyState <= WebSocket.OPEN) ws1.close();
+    if (ws2 && ws2.readyState <= WebSocket.OPEN) ws2.close();
+    await hub.close();
+    await attached.detach();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test("ConsoleHub.close() marks sessions offline, closes active WS, suppresses late onNodeOffline, and prevents reaper restart", async () => {
+  const hub = new ConsoleHub({
+    token: TOKEN,
+    rpcTimeoutMs: 2000,
+    offlineSessionTtlMs: 200,
+    httpOfflineTimeoutMs: 200,
+  });
+  const server = http.createServer();
+  const attached = attachToServer(server, hub, { prefix: "/v1/agent" });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  let wsClient;
+  try {
+    let offlineCount = 0;
+    hub.onNodeOffline(() => {
+      offlineCount += 1;
+    });
+
+    const waitNode = hub.waitForNode("ws-close-node", 3000);
+    wsClient = new WebSocket(`ws://127.0.0.1:${port}/v1/agent/ws`, {
+      headers: { "X-Node-Id": "ws-close-node" },
+    });
+    const wsClosedPromise = new Promise((resolve) => {
+      wsClient.once("close", (code) => resolve(code));
+    });
+    const agentSec = new sec.SecSession({ isAgent: true });
+    wsClient.once("open", () => {
+      wsClient.send(agentSec.buildInit(TOKEN, "ws-rev:a2c:ws-close-node", "ws-close-node"), {
+        binary: true,
+      });
+    });
+    wsClient.on("message", (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const rec = sec.peekRecord(buf);
+      if (rec && rec.flags === sec.RecType.AUTH_RESP) {
+        assert.equal(
+          agentSec.handleResp(TOKEN, "ws-rev:c2a:ws-close-node", "ws-rev:ws-close-node", buf),
+          true,
+        );
+        const hello = serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-close-node" }),
+        );
+        const { pkt } = agentSec.wrapData(
+          sec.RecType.DATA_CTRL,
+          "ws-rev:a2c:ws-close-node",
+          Buffer.from(hello, "utf8"),
+        );
+        wsClient.send(pkt, { binary: true });
+      }
+    });
+
+    const handle = await waitNode;
+    const sess = hub._getSession("ws-close-node");
+    const origToken = sess.wsToken;
+    assert.equal(handle.online, true);
+    assert.ok(origToken);
+
+    await hub.close();
+    assert.equal(handle.online, false);
+    assert.equal(sess.online, false);
+    assert.equal(sess.onlineNotified, false);
+    assert.equal(sess.wsToken, undefined);
+
+    const closeCode = await Promise.race([
+      wsClosedPromise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("active WS not closed on hub.close()")), 2000)),
+    ]);
+    assert.equal(closeCode, 1000);
+
+    // Late unregisterWsConnection after hub.close() must not fire onNodeOffline or restart reaper
+    await hub.unregisterWsConnection(sess, origToken);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(offlineCount, 0);
+    assert.equal(hub["httpReaperTimer"], undefined);
+
+    await assert.rejects(
+      () => hub.waitForNode("ws-close-node", 100),
+      (err) => err instanceof OpsletError && err.code === ErrorCode.INTERNAL_ERROR,
+    );
+
+    // New WS connecting after hub.close() must be rejected with 1011 by nodeHttp adapter
+    const wsAfterClose = new WebSocket(`ws://127.0.0.1:${port}/v1/agent/ws`, {
+      headers: { "X-Node-Id": "ws-after-close" },
+    });
+    const afterCloseCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("new WS after hub.close() not closed")), 2000);
+      const afterSec = new sec.SecSession({ isAgent: true });
+      wsAfterClose.once("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      wsAfterClose.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      wsAfterClose.once("open", () => {
+        wsAfterClose.send(afterSec.buildInit(TOKEN, "ws-rev:a2c:ws-after-close", "ws-after-close"), {
+          binary: true,
+        });
+      });
+      wsAfterClose.on("message", (data) => {
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        const rec = sec.peekRecord(buf);
+        if (rec && rec.flags === sec.RecType.AUTH_RESP) {
+          assert.equal(
+            afterSec.handleResp(TOKEN, "ws-rev:c2a:ws-after-close", "ws-rev:ws-after-close", buf),
+            true,
+          );
+          const hello = serializeEnvelope(
+            makeEventEnvelope("sys.hello", { node_id: "ws-after-close" }),
+          );
+          const { pkt } = afterSec.wrapData(
+            sec.RecType.DATA_CTRL,
+            "ws-rev:a2c:ws-after-close",
+            Buffer.from(hello, "utf8"),
+          );
+          wsAfterClose.send(pkt, { binary: true });
+        }
+      });
+    });
+    assert.equal(afterCloseCode, 1011);
+  } finally {
+    if (wsClient && wsClient.readyState <= WebSocket.OPEN) wsClient.close();
+    await hub.close();
+    await attached.detach();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test("ConsoleHub._sendRpc captures sendCtrlFn and skips microtask send on same-tick reconnect or disconnect", async () => {
+  const hub = new ConsoleHub({ token: TOKEN, rpcTimeoutMs: 1000 });
+  try {
+    // 1. Same-tick reconnect: failed RPC from old connection must never be sent to new connection
+    const sentOld = [];
+    const sentNew = [];
+    const reg1 = await hub.registerWsConnection(
+      "ws-rpc-race",
+      async (text) => {
+        sentOld.push(text);
+      },
+      async () => {},
+      { authNodeId: "ws-rpc-race" },
+    );
+    const node = hub.getNode("ws-rpc-race");
+    const rpcPromise = node.rpc("sys.info", {});
+
+    // Synchronously supersede in the same tick before _sendRpc microtask runs
+    const reg2Promise = hub.registerWsConnection(
+      "ws-rpc-race",
+      async (text) => {
+        sentNew.push(text);
+      },
+      async () => {},
+      { authNodeId: "ws-rpc-race" },
+    );
+    await reg2Promise;
+
+    await assert.rejects(
+      () => rpcPromise,
+      (err) => err instanceof OpsletError && err.code === ErrorCode.INTERNAL_ERROR,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sentOld.length, 0);
+    assert.equal(sentNew.length, 0);
+
+    // 2. Same-tick disconnect without reconnect: no TypeError and no send
+    const rpcPromise2 = node.rpc("sys.info", {});
+    void hub.unregisterWsConnection(reg1.session, reg1.session.wsToken);
+    await assert.rejects(
+      () => rpcPromise2,
+      (err) => err instanceof OpsletError && err.code === ErrorCode.INTERNAL_ERROR,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sentNew.length, 0);
+
+    // 3. Transport sendCtrlFn cleared before microtask without failActive rejects with OpsletError, not TypeError
+    const sent3 = [];
+    const reg3 = await hub.registerWsConnection(
+      "ws-rpc-clear",
+      async (text) => {
+        sent3.push(text);
+      },
+      async () => {},
+      { authNodeId: "ws-rpc-clear" },
+    );
+    const node3 = hub.getNode("ws-rpc-clear");
+    const rpcPromise3 = node3.rpc("sys.info", {});
+    reg3.session.sendCtrlFn = undefined;
+    await assert.rejects(
+      () => rpcPromise3,
+      (err) => err instanceof OpsletError && err.code === ErrorCode.INTERNAL_ERROR,
+    );
+    assert.equal(sent3.length, 0);
+
+    // 4. Unserializable RPC payload rejects without leaking pendingRpcs or timers
+    const reg4 = await hub.registerWsConnection(
+      "ws-rpc-bad-payload",
+      async () => {},
+      async () => {},
+      { authNodeId: "ws-rpc-bad-payload" },
+    );
+    const node4 = hub.getNode("ws-rpc-bad-payload");
+    let timersCreated = 0;
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((...args) => {
+      timersCreated += 1;
+      return origSetTimeout(...args);
+    });
+    try {
+      await assert.rejects(
+        () => node4.rpc("sys.info", { bad: 1n }, { timeoutMs: 60_000 }),
+        TypeError,
+      );
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
+    assert.equal(reg4.session.pendingRpcs.size, 0);
+    assert.equal(timersCreated, 0);
+  } finally {
+    await hub.close();
+  }
+});
+
+test("sys.hello nodeId rebind closes superseded prev session and token-omitted WS handlers stay compatible", async () => {
+  const hub = new ConsoleHub({ token: TOKEN, rpcTimeoutMs: 2000 });
+  try {
+    const closeCalls = [];
+    const offlineIds = [];
+    hub.onNodeOffline((n) => offlineIds.push(n.nodeId));
+
+    // 1. sys.hello rebinding nodeId supersedes prev session, invokes prev closeWs, and rejects stale messages
+    const prevReg = await hub.registerWsConnection(
+      "ws-rebind-target",
+      async () => {},
+      async () => {},
+      {
+        authNodeId: "ws-rebind-target",
+        closeWs: (reason) => closeCalls.push(["prev", reason]),
+      },
+    );
+    assert.equal(
+      await hub.handleWsText(
+        prevReg.session,
+        serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-rebind-target", hostname: "old-host" }),
+        ),
+        prevReg.token,
+      ),
+      true,
+    );
+
+    const newReg = await hub.registerWsConnection(
+      "ws-rebind-temp",
+      async () => {},
+      async () => {},
+      {
+        deferOnlineNotify: true,
+        closeWs: (reason) => closeCalls.push(["new", reason]),
+      },
+    );
+    assert.equal(
+      await hub.handleWsText(
+        newReg.session,
+        serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-rebind-target", hostname: "new-host" }),
+        ),
+        newReg.token,
+      ),
+      true,
+    );
+    assert.equal(closeCalls.length, 1);
+    assert.equal(closeCalls[0][0], "prev");
+    assert.equal(prevReg.session.online, false);
+    assert.equal(prevReg.session.wsToken, undefined);
+    assert.deepEqual(offlineIds, ["ws-rebind-target"]);
+
+    assert.equal(
+      await hub.handleWsText(
+        prevReg.session,
+        serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-rebind-target", hostname: "stale-host" }),
+        ),
+        prevReg.token,
+      ),
+      false,
+    );
+    assert.equal(
+      await hub.handleWsBinary(
+        prevReg.session,
+        encodeFrame({
+          kind: StreamKind.STDOUT,
+          flags: 0,
+          streamId: 902,
+          seq: 1,
+          payload: Buffer.from("stale-rebind-frame"),
+        }),
+        prevReg.token,
+      ),
+      false,
+    );
+    assert.equal(hub.getNode("ws-rebind-target").online, true);
+    assert.equal(newReg.session.metadata.hostname, "new-host");
+    assert.equal(newReg.session.earlyFrames.size, 0);
+
+    // 2. Legacy calls without token argument remain backward-compatible
+    const legacyReg = await hub.registerWsConnection(
+      "ws-legacy-call",
+      async () => {},
+      async () => {},
+      { authNodeId: "ws-legacy-call", deferOnlineNotify: true },
+    );
+    assert.equal(
+      await hub.handleWsText(
+        legacyReg.session,
+        serializeEnvelope(
+          makeEventEnvelope("sys.hello", { node_id: "ws-legacy-call", hostname: "legacy-host" }),
+        ),
+      ),
+      true,
+    );
+    assert.equal(legacyReg.session.metadata.hostname, "legacy-host");
+    assert.equal(
+      await hub.handleWsBinary(
+        legacyReg.session,
+        encodeFrame({
+          kind: StreamKind.STDOUT,
+          flags: 0,
+          streamId: 903,
+          seq: 1,
+          payload: Buffer.from("legacy-frame"),
+        }),
+      ),
+      true,
+    );
+    assert.equal(await hub.ensureWsOnlineNotified(legacyReg.session), true);
+
+    assert.equal(await hub.removeNode("ws-legacy-call"), true);
+    assert.equal(
+      await hub.handleWsText(
+        legacyReg.session,
+        serializeEnvelope(makeEventEnvelope("sys.hello", { node_id: "ws-legacy-call" })),
+      ),
+      false,
+    );
+  } finally {
+    await hub.close();
+  }
+});
+
+test("nodeHttp GET /file/{xfer_id} >1 MiB backpressure sync-destroy and TCP reset do not deadlock or leak temp files", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "opslet-js-bp-"));
+  const hub = new ConsoleHub({ token: TOKEN });
+  const server = http.createServer();
+  const attached = attachToServer(server, hub, { prefix: "/v1/agent" });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  try {
+    await hub.handleHttpPoll("bp-node", { node: { node_id: "bp-node" } });
+    const sess = hub["sessions"].get("bp-node");
+
+    // 1. Synchronous destruction inside res.write() returning false must not hang
+    const syncTmp = path.join(tmpDir, "sync-destroy.bin");
+    const bigPayload = crypto.randomBytes(1536 * 1024); // 1.5 MiB (>1 MiB streaming path)
+    await fsp.writeFile(syncTmp, bigPayload);
+    const syncStaged = new StagedFile({
+      nodeId: "bp-node",
+      xferId: "xfer-sync-destroy",
+      streamId: 701,
+      totalSize: bigPayload.length,
+      filePath: syncTmp,
+      tempOwned: true,
+    });
+    sess.stagedByXfer.set("xfer-sync-destroy", syncStaged);
+
+    const reqPath = "/v1/agent/file/xfer-sync-destroy";
+    const hdrs = signedHeaders("GET", reqPath, "bp-node");
+    const lowerHeaders = Object.fromEntries(
+      Object.entries(hdrs).map(([k, v]) => [k.toLowerCase(), v]),
+    );
+    const fakeReq = Object.assign(new Readable({ read() {} }), {
+      method: "GET",
+      url: reqPath,
+      headers: lowerHeaders,
+      socket: { destroyed: false },
+    });
+    fakeReq.push(null);
+
+    const { EventEmitter } = await import("node:events");
+    let writeCalls = 0;
+    const fakeRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      closed: false,
+      writableEnded: false,
+      writableAborted: false,
+      headersSent: false,
+      socket: Object.assign(new EventEmitter(), { destroyed: false }),
+      writeHead() {
+        this.headersSent = true;
+        return this;
+      },
+      write() {
+        writeCalls += 1;
+        this.destroyed = true;
+        this.closed = true;
+        this.socket.destroyed = true;
+        return false;
+      },
+      end() {
+        this.writableEnded = true;
+        return this;
+      },
+      destroy() {
+        this.destroyed = true;
+        this.closed = true;
+        return this;
+      },
+    });
+
+    server.emit("request", fakeReq, fakeRes);
+    // Poll until write() fired and releaseDownload() ran so cleanup() unlinks syncTmp
+    const deadline1 = Date.now() + 3000;
+    while (writeCalls === 0 && Date.now() < deadline1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(writeCalls, 1, "expected first streaming chunk write");
+    await syncStaged.cleanup();
+    let syncRemoved = false;
+    while (Date.now() < deadline1) {
+      try {
+        await fsp.access(syncTmp);
+      } catch {
+        syncRemoved = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(syncRemoved, true, "sync-destroyed download must release activeDownloads and unlink temp file");
+    assert.equal(syncStaged["activeDownloads"], 0);
+
+    // 2. Real TCP reset mid-download on >1 MiB file must also release activeDownloads and unlink temp file
+    const rstTmp = path.join(tmpDir, "tcp-rst.bin");
+    const rstPayload = crypto.randomBytes(2 * 1024 * 1024);
+    await fsp.writeFile(rstTmp, rstPayload);
+    const rstStaged = new StagedFile({
+      nodeId: "bp-node",
+      xferId: "xfer-tcp-rst",
+      streamId: 702,
+      totalSize: rstPayload.length,
+      filePath: rstTmp,
+      tempOwned: true,
+    });
+    sess.stagedByXfer.set("xfer-tcp-rst", rstStaged);
+
+    const rstPath = "/v1/agent/file/xfer-tcp-rst";
+    const rstHdrs = signedHeaders("GET", rstPath, "bp-node");
+    await new Promise((resolve, reject) => {
+      const sock = net.connect(port, "127.0.0.1", () => {
+        const rawReq =
+          `GET ${rstPath} HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${port}\r\n` +
+          Object.entries(rstHdrs)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join("\r\n") +
+          "\r\n\r\n";
+        sock.write(rawReq);
+      });
+      sock.once("data", () => {
+        sock.resetAndDestroy();
+        resolve();
+      });
+      sock.once("error", reject);
+    });
+
+    await rstStaged.cleanup();
+    const deadline2 = Date.now() + 3000;
+    let rstRemoved = false;
+    while (Date.now() < deadline2) {
+      try {
+        await fsp.access(rstTmp);
+      } catch {
+        rstRemoved = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(rstRemoved, true, "TCP-reset download must release activeDownloads and unlink temp file");
+    assert.equal(rstStaged["activeDownloads"], 0);
+  } finally {
+    await attached.detach();
+    await new Promise((r) => server.close(r));
+    await hub.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("nodeHttp GET /file/{xfer_id} >1 MiB refreshes activity during slow hashing and streaming", async () => {
+  const hub = new ConsoleHub({ token: TOKEN });
+  const server = http.createServer();
+  const attached = attachToServer(server, hub, { prefix: "/v1/agent" });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  try {
+    await hub.handleHttpPoll("slow-node", { node: { node_id: "slow-node" } });
+    const node = hub.getNode("slow-node");
+    const sess = hub["sessions"].get("slow-node");
+
+    const payload = crypto.randomBytes(1536 * 1024); // 1.5 MiB (24 x 64 KiB chunks)
+    // Short idle timeout (220ms); both hashing (~288ms) and streaming (~288ms) exceed it individually
+    const putPromise = node.putFile(payload, "/tmp/slow.bin", { timeoutMs: 220 });
+
+    const poll = await hub.handleHttpPoll("slow-node", { node: { node_id: "slow-node" } });
+    const initReq = poll.messages.find((m) => m.op === "file.put.init");
+    assert.ok(initReq);
+
+    await hub.handleHttpReply("slow-node", {
+      node_id: "slow-node",
+      messages: [
+        makeRespOkEnvelope(initReq.id, "file.put.init", {
+          xfer_id: "xfer-slow-js",
+          stream_id: 711,
+        }),
+      ],
+    });
+
+    const staged = sess.stagedByXfer.get("xfer-slow-js");
+    assert.ok(staged);
+    const origStreamRange = staged.streamRange.bind(staged);
+    let streamPasses = 0;
+    let activityHits = 0;
+    const origOnActivity = staged.onActivity;
+    staged.onActivity = () => {
+      activityHits += 1;
+      origOnActivity?.();
+    };
+    staged.streamRange = async (start, end, onChunk, chunkSize) => {
+      streamPasses += 1;
+      return origStreamRange(
+        start,
+        end,
+        async (chunk) => {
+          await new Promise((r) => setTimeout(r, 12));
+          return onChunk(chunk);
+        },
+        chunkSize,
+      );
+    };
+
+    const dlPath = "/v1/agent/file/xfer-slow-js";
+    const resp = await fetch(`http://127.0.0.1:${port}${dlPath}`, {
+      headers: signedHeaders("GET", dlPath, "slow-node"),
+    });
+    assert.equal(resp.status, 200);
+    const got = Buffer.from(await resp.arrayBuffer());
+    assert.equal(got.length, payload.length);
+    assert.equal(sec.sha256Hex(got), sec.sha256Hex(payload));
+    assert.equal(streamPasses, 2, "expected separate hash and stream passes for >1 MiB");
+    assert.ok(activityHits > 20, `expected mid-transfer activity refreshes, got ${activityHits}`);
+
+    await hub.handleHttpReply("slow-node", {
+      node_id: "slow-node",
+      messages: [
+        makeEventEnvelope("file.done", {
+          xfer_id: "xfer-slow-js",
+          stream_id: 711,
+          size: payload.length,
+        }),
+      ],
+    });
+
+    const res = await putPromise;
+    assert.equal(res.size, payload.length);
+    assert.equal(res.xferId, "xfer-slow-js");
+  } finally {
+    await attached.detach();
+    await new Promise((r) => server.close(r));
+    await hub.close();
+  }
+});
+
+test("reverse HTTP putFile validates xfer_id/stream_id, rejects conflicts without corrupting active transfers", async () => {
+  const hub = new ConsoleHub({ token: TOKEN });
+
+  try {
+    await hub.handleHttpPoll("val-node", { node: { node_id: "val-node" } });
+    const node = hub.getNode("val-node");
+    const sess = hub["sessions"].get("val-node");
+
+    const invalidReplies = [
+      { stream_id: 10 },
+      { xfer_id: "", stream_id: 10 },
+      { xfer_id: "bad/xfer", stream_id: 10 },
+      { xfer_id: 123, stream_id: 10 },
+      { xfer_id: "ok-xfer" },
+      { xfer_id: "ok-xfer", stream_id: 0 },
+      { xfer_id: "ok-xfer", stream_id: -5 },
+      { xfer_id: "ok-xfer", stream_id: 1.5 },
+      { xfer_id: "ok-xfer", stream_id: "10" },
+      { xfer_id: "ok-xfer", stream_id: 0x100000000 },
+    ];
+
+    for (const badData of invalidReplies) {
+      const p = node.putFile(Readable.from([Buffer.from("invalid-id-test")]), "/tmp/bad.bin", {
+        timeoutMs: 2000,
+      });
+      // Drain poll after microtask so stageStreamToTemp completes and RPC is queued
+      let initReq;
+      for (let i = 0; i < 50 && !initReq; i += 1) {
+        const poll = await hub.handleHttpPoll("val-node", { node: { node_id: "val-node" } });
+        initReq = poll.messages.find((m) => m.op === "file.put.init");
+        if (!initReq) await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(initReq, "expected file.put.init request");
+      await hub.handleHttpReply("val-node", {
+        node_id: "val-node",
+        messages: [makeRespOkEnvelope(initReq.id, "file.put.init", badData)],
+      });
+      await assert.rejects(
+        () => p,
+        (err) => err instanceof OpsletError && err.code === ErrorCode.BAD_REQUEST,
+      );
+      assert.equal(sess.stagedByXfer.size, 0);
+      assert.equal(sess.stagedByStream.size, 0);
+    }
+
+    // Active transfer A
+    const putA = node.putFile(Buffer.from("active-transfer-A"), "/tmp/a.bin", { timeoutMs: 3000 });
+    const pollA = await hub.handleHttpPoll("val-node", { node: { node_id: "val-node" } });
+    const initA = pollA.messages.find((m) => m.op === "file.put.init");
+    assert.ok(initA);
+    await hub.handleHttpReply("val-node", {
+      node_id: "val-node",
+      messages: [makeRespOkEnvelope(initA.id, "file.put.init", { xfer_id: "xfer-a", stream_id: 81 })],
+    });
+    const stagedA = sess.stagedByXfer.get("xfer-a");
+    assert.ok(stagedA);
+
+    // Conflicting transfer B with duplicate xfer_id must be rejected without aborting or removing A
+    const putB = node.putFile(Readable.from([Buffer.from("conflict-B")]), "/tmp/b.bin", {
+      timeoutMs: 3000,
+    });
+    let initB;
+    for (let i = 0; i < 50 && !initB; i += 1) {
+      const pollB = await hub.handleHttpPoll("val-node", { node: { node_id: "val-node" } });
+      initB = pollB.messages.find((m) => m.op === "file.put.init");
+      if (!initB) await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(initB);
+    await hub.handleHttpReply("val-node", {
+      node_id: "val-node",
+      messages: [makeRespOkEnvelope(initB.id, "file.put.init", { xfer_id: "xfer-a", stream_id: 82 })],
+    });
+    await assert.rejects(
+      () => putB,
+      (err) => err instanceof OpsletError && err.code === ErrorCode.CONFLICT,
+    );
+    assert.equal(sess.stagedByXfer.get("xfer-a"), stagedA);
+    assert.equal(sess.stagedByStream.get(81), stagedA);
+    assert.equal(sess.stagedByStream.has(82), false);
+
+    // Conflicting transfer C with duplicate stream_id must be rejected without aborting or removing A
+    const putC = node.putFile(Buffer.from("conflict-C"), "/tmp/c.bin", { timeoutMs: 3000 });
+    const pollC = await hub.handleHttpPoll("val-node", { node: { node_id: "val-node" } });
+    const initC = pollC.messages.find((m) => m.op === "file.put.init");
+    assert.ok(initC);
+    await hub.handleHttpReply("val-node", {
+      node_id: "val-node",
+      messages: [makeRespOkEnvelope(initC.id, "file.put.init", { xfer_id: "xfer-c", stream_id: 81 })],
+    });
+    await assert.rejects(
+      () => putC,
+      (err) => err instanceof OpsletError && err.code === ErrorCode.CONFLICT,
+    );
+    assert.equal(sess.stagedByXfer.get("xfer-a"), stagedA);
+    assert.equal(sess.stagedByStream.get(81), stagedA);
+    assert.equal(sess.stagedByXfer.has("xfer-c"), false);
+
+    // Ensure no spurious file.abort was queued for active transfer A
+    const checkPoll = await hub.handleHttpPoll("val-node", { node: { node_id: "val-node" } });
+    assert.equal(
+      checkPoll.messages.some((m) => m.op === "file.abort"),
+      false,
+      "rejected conflicting putFile must not emit file.abort for existing transfer",
+    );
+
+    // Complete A cleanly
+    await hub.handleHttpReply("val-node", {
+      node_id: "val-node",
+      messages: [
+        makeEventEnvelope("file.done", {
+          xfer_id: "xfer-a",
+          stream_id: 81,
+          size: Buffer.byteLength("active-transfer-A"),
+        }),
+      ],
+    });
+    const resA = await putA;
+    assert.equal(resA.xferId, "xfer-a");
+    assert.equal(resA.size, Buffer.byteLength("active-transfer-A"));
+    assert.equal(sess.stagedByXfer.size, 0);
+    assert.equal(sess.stagedByStream.size, 0);
+  } finally {
+    await hub.close();
+  }
+});
+
+test("attachToServer stacked mounts: detaching inner first preserves outer mount, host routes, and WS upgrades without duplicate calls", async () => {
+  const hubA = new ConsoleHub({ token: TOKEN });
+  const hubB = new ConsoleHub({ token: TOKEN });
+
+  const hostHttpHits = [];
+  const hostUpgradeHits = [];
+  const hostReqListener = (req, res) => {
+    hostHttpHits.push(req.url);
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end(`host:${req.url}`);
+  };
+  const hostWss = new WebSocketServer({ noServer: true });
+  hostWss.on("connection", (ws, req) => {
+    ws.on("message", (msg) => ws.send(`host-ws:${req.url}:${msg.toString()}`));
+  });
+  const hostUpgradeListener = (req, socket, head) => {
+    hostUpgradeHits.push(req.url);
+    hostWss.handleUpgrade(req, socket, head, (ws) => hostWss.emit("connection", ws, req));
+  };
+
+  const server = http.createServer(hostReqListener);
+  server.on("upgrade", hostUpgradeListener);
+
+  const attachedA = attachToServer(server, hubA, { prefix: "/v1/a" });
+  const attachedB = attachToServer(server, hubB, { prefix: "/v1/b" });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  const connectOpsletWs = async (wsPath, nodeId, targetHub) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`, {
+      headers: { "X-Node-Id": nodeId },
+    });
+    const clientSec = new sec.SecSession({ isAgent: true });
+    await new Promise((resolve, reject) => {
+      ws.once("open", () => {
+        ws.send(clientSec.buildInit(TOKEN, `ws-rev:a2c:${nodeId}`, nodeId), { binary: true });
+      });
+      ws.once("message", (data) => {
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        if (clientSec.handleResp(TOKEN, `ws-rev:c2a:${nodeId}`, `ws-rev:${nodeId}`, buf)) {
+          resolve();
+        } else {
+          reject(new Error("handshake failed"));
+        }
+      });
+      ws.once("error", reject);
+      ws.once("unexpected-response", (_req, res) =>
+        reject(new Error(`unexpected ws status ${res.statusCode}`)),
+      );
+    });
+    const helloBytes = Buffer.from(
+      serializeEnvelope(makeEventEnvelope("sys.hello", { node_id: nodeId })),
+      "utf8",
+    );
+    ws.send(clientSec.wrapData(sec.RecType.DATA_CTRL, `ws-rev:a2c:${nodeId}`, helloBytes).pkt, {
+      binary: true,
+    });
+    const node = await targetHub.waitForNode(nodeId, 3000);
+    assert.equal(node.nodeId, nodeId);
+    ws.close();
+  };
+
+  const connectHostWs = (wsPath, payload) =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`);
+      ws.once("open", () => ws.send(payload));
+      ws.once("message", (data) => {
+        ws.close();
+        resolve(data.toString());
+      });
+      ws.once("error", reject);
+      ws.once("unexpected-response", (_req, res) =>
+        reject(new Error(`unexpected host ws status ${res.statusCode}`)),
+      );
+    });
+
+  const postPoll = async (pollPath, nodeId) => {
+    const body = Buffer.from(JSON.stringify({ node: { node_id: nodeId }, wait_ms: 0 }), "utf8");
+    return fetch(`http://127.0.0.1:${port}${pollPath}`, {
+      method: "POST",
+      headers: signedHeaders("POST", pollPath, nodeId, body),
+      body,
+    });
+  };
+
+  try {
+    // Both mounts and host routes work before any detach
+    assert.equal((await postPoll("/v1/a/poll", "node-a1")).status, 200);
+    assert.equal((await postPoll("/v1/b/poll", "node-b1")).status, 200);
+    await connectOpsletWs("/v1/a/ws", "ws-a1", hubA);
+    await connectOpsletWs("/v1/b/ws", "ws-b1", hubB);
+
+    const hostBefore = await fetch(`http://127.0.0.1:${port}/host-before`);
+    assert.equal(hostBefore.status, 200);
+    assert.equal(await hostBefore.text(), "host:/host-before");
+    assert.deepEqual(hostHttpHits, ["/host-before"]);
+    assert.equal(await connectHostWs("/host-ws", "ping1"), "host-ws:/host-ws:ping1");
+    assert.deepEqual(hostUpgradeHits, ["/host-ws"]);
+
+    // Detach INNER mount A first (and repeat detach to verify idempotency)
+    await attachedA.detach();
+    await attachedA.detach();
+
+    // A's HTTP and WS prefixes must no longer be intercepted; they fall through to host ONCE
+    hostHttpHits.length = 0;
+    hostUpgradeHits.length = 0;
+
+    const detachedAPoll = await postPoll("/v1/a/poll", "node-a2");
+    assert.equal(detachedAPoll.status, 200);
+    assert.equal(await detachedAPoll.text(), "host:/v1/a/poll");
+    assert.deepEqual(hostHttpHits, ["/v1/a/poll"]);
+
+    assert.equal(await connectHostWs("/v1/a/ws", "after-a"), "host-ws:/v1/a/ws:after-a");
+    assert.deepEqual(hostUpgradeHits, ["/v1/a/ws"]);
+
+    // Host HTTP and WS routes still run exactly once (no duplicate call / ERR_HTTP_HEADERS_SENT)
+    hostHttpHits.length = 0;
+    hostUpgradeHits.length = 0;
+    const hostMid = await fetch(`http://127.0.0.1:${port}/host-mid`);
+    assert.equal(hostMid.status, 200);
+    assert.equal(await hostMid.text(), "host:/host-mid");
+    assert.deepEqual(hostHttpHits, ["/host-mid"]);
+    assert.equal(await connectHostWs("/host-ws", "ping2"), "host-ws:/host-ws:ping2");
+    assert.deepEqual(hostUpgradeHits, ["/host-ws"]);
+
+    // Outer mount B still handles both HTTP and WS cleanly
+    assert.equal((await postPoll("/v1/b/poll", "node-b2")).status, 200);
+    await connectOpsletWs("/v1/b/ws", "ws-b2", hubB);
+
+    // Now detach OUTER mount B (and repeat detach for idempotency)
+    await attachedB.detach();
+    await attachedB.detach();
+
+    // Original host listeners are restored cleanly with zero Opslet listeners remaining
+    assert.deepEqual(server.listeners("request"), [hostReqListener]);
+    assert.deepEqual(server.listeners("upgrade"), [hostUpgradeListener]);
+
+    hostHttpHits.length = 0;
+    hostUpgradeHits.length = 0;
+    const detachedBPoll = await postPoll("/v1/b/poll", "node-b3");
+    assert.equal(detachedBPoll.status, 200);
+    assert.equal(await detachedBPoll.text(), "host:/v1/b/poll");
+    assert.deepEqual(hostHttpHits, ["/v1/b/poll"]);
+    assert.equal(await connectHostWs("/v1/b/ws", "after-b"), "host-ws:/v1/b/ws:after-b");
+    assert.deepEqual(hostUpgradeHits, ["/v1/b/ws"]);
+  } finally {
+    await attachedA.detach();
+    await attachedB.detach();
+    await hubA.close();
+    await hubB.close();
+    for (const c of hostWss.clients) c.terminate();
+    await new Promise((r) => hostWss.close(r));
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test("attachToServer 3-layer out-of-order/concurrent detach preserves post-attach host listeners and registration order", async () => {
+  const hubA = new ConsoleHub({ token: TOKEN });
+  const hubB = new ConsoleHub({ token: TOKEN });
+  const hubC = new ConsoleHub({ token: TOKEN });
+
+  const reqOrder = [];
+  const upgOrder = [];
+  const hostWss = new WebSocketServer({ noServer: true });
+  hostWss.on("connection", (ws) => {
+    ws.on("message", (msg) => ws.send(`ok:${msg.toString()}`));
+  });
+
+  const req1 = (req, _res) => {
+    reqOrder.push(`req1:${req.url}`);
+  };
+  const req2 = (req, res) => {
+    reqOrder.push(`req2:${req.url}`);
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end(reqOrder.join(","));
+  };
+  const reqOnce = (req, _res) => {
+    reqOrder.push(`reqOnce:${req.url}`);
+  };
+  const upg1 = (req, _socket, _head) => {
+    upgOrder.push(`upg1:${req.url}`);
+  };
+  const upg2 = (req, socket, head) => {
+    upgOrder.push(`upg2:${req.url}`);
+    hostWss.handleUpgrade(req, socket, head, (ws) => hostWss.emit("connection", ws, req));
+  };
+
+  const server = http.createServer();
+  server.on("request", req1);
+  server.on("upgrade", upg1);
+
+  const attachedA = attachToServer(server, hubA, { prefix: "/v1/a" });
+  const attachedB = attachToServer(server, hubB, { prefix: "/v1/b" });
+  const attachedC = attachToServer(server, hubC, { prefix: "/v1/c" });
+
+  // Add ordinary & once host listeners AFTER attachToServer
+  server.on("request", req2);
+  server.once("request", reqOnce);
+  server.on("upgrade", upg2);
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  const postPoll = async (pollPath, nodeId) => {
+    const body = Buffer.from(JSON.stringify({ node: { node_id: nodeId }, wait_ms: 0 }), "utf8");
+    return fetch(`http://127.0.0.1:${port}${pollPath}`, {
+      method: "POST",
+      headers: signedHeaders("POST", pollPath, nodeId, body),
+      body,
+    });
+  };
+
+  const echoHostWs = (wsPath, payload) =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`);
+      ws.once("open", () => ws.send(payload));
+      ws.once("message", (data) => {
+        ws.close();
+        resolve(data.toString());
+      });
+      ws.once("error", reject);
+    });
+
+  try {
+    // Verify all 3 mounts and host listeners (including once listener)
+    assert.equal((await postPoll("/v1/a/poll", "n3-a")).status, 200);
+    assert.equal((await postPoll("/v1/b/poll", "n3-b")).status, 200);
+    assert.equal((await postPoll("/v1/c/poll", "n3-c")).status, 200);
+
+    reqOrder.length = 0;
+    const r1 = await fetch(`http://127.0.0.1:${port}/host-1`);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(reqOrder, ["req1:/host-1", "req2:/host-1", "reqOnce:/host-1"]);
+
+    // Detach MIDDLE mount B concurrently twice (idempotent)
+    await Promise.all([attachedB.detach(), attachedB.detach()]);
+
+    // B now falls through to host (reqOnce must NOT fire again); A and C remain active
+    reqOrder.length = 0;
+    const rB = await postPoll("/v1/b/poll", "n3-b2");
+    assert.equal(rB.status, 200);
+    assert.deepEqual(reqOrder, ["req1:/v1/b/poll", "req2:/v1/b/poll"]);
+
+    assert.equal((await postPoll("/v1/a/poll", "n3-a2")).status, 200);
+    assert.equal((await postPoll("/v1/c/poll", "n3-c2")).status, 200);
+
+    upgOrder.length = 0;
+    assert.equal(await echoHostWs("/v1/b/ws", "mid"), "ok:mid");
+    assert.deepEqual(upgOrder, ["upg1:/v1/b/ws", "upg2:/v1/b/ws"]);
+
+    // Add another host listener synchronously right before concurrent detach of remaining mounts (A & C)
+    const reqSync = (req, _res) => {
+      reqOrder.push(`reqSync:${req.url}`);
+    };
+    server.on("request", reqSync);
+    await Promise.all([attachedA.detach(), attachedC.detach()]);
+
+    // Repeat detach on all mounts must not disturb restored host listeners
+    await Promise.all([attachedA.detach(), attachedB.detach(), attachedC.detach()]);
+
+    // All host listeners (pre-attach, post-attach, and sync-before-detach) are restored in exact order
+    assert.deepEqual(server.listeners("request"), [req1, req2, reqSync]);
+    assert.deepEqual(server.listeners("upgrade"), [upg1, upg2]);
+
+    reqOrder.length = 0;
+    const rFinal = await fetch(`http://127.0.0.1:${port}/v1/c/poll`);
+    assert.equal(rFinal.status, 200);
+    assert.deepEqual(reqOrder, ["req1:/v1/c/poll", "req2:/v1/c/poll", "reqSync:/v1/c/poll"]);
+
+    upgOrder.length = 0;
+    assert.equal(await echoHostWs("/v1/a/ws", "end"), "ok:end");
+    assert.deepEqual(upgOrder, ["upg1:/v1/a/ws", "upg2:/v1/a/ws"]);
+  } finally {
+    await Promise.all([attachedA.detach(), attachedB.detach(), attachedC.detach()]);
+    await hubA.close();
+    await hubB.close();
+    await hubC.close();
+    for (const c of hostWss.clients) c.terminate();
+    await new Promise((r) => hostWss.close(r));
+    await new Promise((r) => server.close(r));
+  }
+});

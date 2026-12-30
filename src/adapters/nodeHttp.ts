@@ -42,18 +42,246 @@ export const DEFAULT_MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024;
 
 const WS_MSG_HIGH_WATER = 64;
 const WS_MSG_LOW_WATER = 16;
-const OPSLET_ATTACH_HANDLER = Symbol("opsletAttachHandler");
-const OPSLET_REQ_HANDLED = Symbol("opsletReqHandled");
-const OPSLET_HOST_CALLED = Symbol("opsletHostCalled");
+
+type RequestListenerFn = (req: http.IncomingMessage, res: http.ServerResponse) => void;
+type UpgradeListenerFn = (req: http.IncomingMessage, socket: Duplex, head: Buffer) => void;
 
 type RawListenerFn = ((...args: any[]) => void) & {
   listener?: (...args: any[]) => void;
-  [OPSLET_ATTACH_HANDLER]?: boolean;
 };
 
 interface WrappedListener<T extends (...args: any[]) => void> {
   fn: T;
   once: boolean;
+}
+
+interface AttachedMount {
+  detached: boolean;
+  tryHandleRequest(req: http.IncomingMessage, res: http.ServerResponse): boolean;
+  tryHandleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): boolean;
+}
+
+interface ServerDispatcher {
+  readonly mounts: AttachedMount[];
+  readonly hostRequestListeners: Array<WrappedListener<RequestListenerFn>>;
+  readonly hostUpgradeListeners: Array<WrappedListener<UpgradeListenerFn>>;
+  readonly dispatchRequest: RequestListenerFn;
+  readonly dispatchUpgrade: UpgradeListenerFn;
+  readonly onNewListener: (event: string | symbol, listener: RawListenerFn) => void;
+  tearingDown: boolean;
+}
+
+const serverDispatchers = new WeakMap<http.Server, ServerDispatcher>();
+
+function captureRawListeners<T extends (...args: any[]) => void>(
+  httpServer: http.Server,
+  event: "request" | "upgrade",
+): Array<WrappedListener<T>> {
+  const raw = httpServer.rawListeners(event) as RawListenerFn[];
+  return raw.map((entry) => {
+    if (typeof entry.listener === "function") {
+      return { fn: entry.listener as T, once: true };
+    }
+    return { fn: entry as T, once: false };
+  });
+}
+
+function getOrCreateDispatcher(httpServer: http.Server): ServerDispatcher {
+  const existing = serverDispatchers.get(httpServer);
+  if (existing && !existing.tearingDown) {
+    return existing;
+  }
+
+  const hostRequestListeners = captureRawListeners<RequestListenerFn>(httpServer, "request");
+  httpServer.removeAllListeners("request");
+
+  const hostUpgradeListeners = captureRawListeners<UpgradeListenerFn>(httpServer, "upgrade");
+  httpServer.removeAllListeners("upgrade");
+
+  const mounts: AttachedMount[] = [];
+
+  const dispatchRequest: RequestListenerFn = (req, res) => {
+    const mountSnapshot = mounts.slice();
+    for (let i = mountSnapshot.length - 1; i >= 0; i -= 1) {
+      const mount = mountSnapshot[i];
+      if (!mount.detached && mount.tryHandleRequest(req, res)) {
+        return;
+      }
+    }
+
+    if (hostRequestListeners.length > 0) {
+      const snapshot = hostRequestListeners.slice();
+      for (const item of snapshot) {
+        if (item.once) {
+          const idx = hostRequestListeners.indexOf(item);
+          if (idx >= 0) hostRequestListeners.splice(idx, 1);
+        }
+        item.fn.call(httpServer, req, res);
+      }
+      return;
+    }
+
+    const raw = httpServer.rawListeners("request");
+    const hasOtherHostListeners = raw.some((fn) => fn !== dispatchRequest);
+    if (
+      !hasOtherHostListeners &&
+      raw.includes(dispatchRequest) &&
+      !res.headersSent &&
+      !res.writableEnded &&
+      !res.destroyed
+    ) {
+      sendErr(res, 404, ErrorCode.NOT_FOUND, "not found");
+    }
+  };
+
+  const dispatchUpgrade: UpgradeListenerFn = (req, socket, head) => {
+    const mountSnapshot = mounts.slice();
+    for (let i = mountSnapshot.length - 1; i >= 0; i -= 1) {
+      const mount = mountSnapshot[i];
+      if (!mount.detached && mount.tryHandleUpgrade(req, socket, head)) {
+        return;
+      }
+    }
+
+    if (hostUpgradeListeners.length > 0) {
+      const snapshot = hostUpgradeListeners.slice();
+      for (const item of snapshot) {
+        if (item.once) {
+          const idx = hostUpgradeListeners.indexOf(item);
+          if (idx >= 0) hostUpgradeListeners.splice(idx, 1);
+        }
+        item.fn.call(httpServer, req, socket, head);
+      }
+      return;
+    }
+
+    const raw = httpServer.rawListeners("upgrade");
+    const hasOtherHostListeners = raw.some((fn) => fn !== dispatchUpgrade);
+    if (!hasOtherHostListeners && raw.includes(dispatchUpgrade)) {
+      try {
+        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      } catch {
+        // ignore write error on closing socket
+      }
+      socket.destroy();
+    }
+  };
+
+  const onNewListener = (event: string | symbol, listener: RawListenerFn): void => {
+    if (state.tearingDown) return;
+    if (event === "request" && listener !== dispatchRequest) {
+      queueMicrotask(() => {
+        if (state.tearingDown || !httpServer.rawListeners("request").includes(dispatchRequest)) {
+          return;
+        }
+        const raw = httpServer.rawListeners("request") as RawListenerFn[];
+        let match: RawListenerFn | undefined;
+        for (let i = raw.length - 1; i >= 0; i -= 1) {
+          const entry = raw[i];
+          if (entry === listener || entry.listener === listener) {
+            match = entry;
+            break;
+          }
+        }
+        if (!match) return;
+        const isOnce = match !== listener && match.listener === listener;
+        httpServer.off("request", listener);
+        hostRequestListeners.push({
+          fn: listener as RequestListenerFn,
+          once: isOnce,
+        });
+      });
+    } else if (event === "upgrade" && listener !== dispatchUpgrade) {
+      queueMicrotask(() => {
+        if (state.tearingDown || !httpServer.rawListeners("upgrade").includes(dispatchUpgrade)) {
+          return;
+        }
+        const raw = httpServer.rawListeners("upgrade") as RawListenerFn[];
+        let match: RawListenerFn | undefined;
+        for (let i = raw.length - 1; i >= 0; i -= 1) {
+          const entry = raw[i];
+          if (entry === listener || entry.listener === listener) {
+            match = entry;
+            break;
+          }
+        }
+        if (!match) return;
+        const isOnce = match !== listener && match.listener === listener;
+        httpServer.off("upgrade", listener);
+        hostUpgradeListeners.push({
+          fn: listener as UpgradeListenerFn,
+          once: isOnce,
+        });
+      });
+    }
+  };
+
+  const state: ServerDispatcher = {
+    mounts,
+    hostRequestListeners,
+    hostUpgradeListeners,
+    dispatchRequest,
+    dispatchUpgrade,
+    onNewListener,
+    tearingDown: false,
+  };
+
+  httpServer.on("request", dispatchRequest);
+  httpServer.on("upgrade", dispatchUpgrade);
+  httpServer.on("newListener", onNewListener);
+  serverDispatchers.set(httpServer, state);
+  return state;
+}
+
+function detachMount(
+  httpServer: http.Server,
+  state: ServerDispatcher,
+  mount: AttachedMount,
+): void {
+  const idx = state.mounts.indexOf(mount);
+  if (idx >= 0) {
+    state.mounts.splice(idx, 1);
+  }
+  if (state.mounts.length > 0 || state.tearingDown) {
+    return;
+  }
+
+  state.tearingDown = true;
+  if (serverDispatchers.get(httpServer) === state) {
+    serverDispatchers.delete(httpServer);
+  }
+
+  httpServer.off("newListener", state.onNewListener);
+  httpServer.off("request", state.dispatchRequest);
+  httpServer.off("upgrade", state.dispatchUpgrade);
+
+  const remainingReq = captureRawListeners<RequestListenerFn>(httpServer, "request");
+  const restoredReq = state.hostRequestListeners.splice(0);
+  if (restoredReq.length > 0) {
+    httpServer.removeAllListeners("request");
+    for (const item of restoredReq) {
+      if (item.once) httpServer.once("request", item.fn);
+      else httpServer.on("request", item.fn);
+    }
+    for (const item of remainingReq) {
+      if (item.once) httpServer.once("request", item.fn);
+      else httpServer.on("request", item.fn);
+    }
+  }
+
+  const remainingUpg = captureRawListeners<UpgradeListenerFn>(httpServer, "upgrade");
+  const restoredUpg = state.hostUpgradeListeners.splice(0);
+  if (restoredUpg.length > 0) {
+    httpServer.removeAllListeners("upgrade");
+    for (const item of restoredUpg) {
+      if (item.once) httpServer.once("upgrade", item.fn);
+      else httpServer.on("upgrade", item.fn);
+    }
+    for (const item of remainingUpg) {
+      if (item.once) httpServer.once("upgrade", item.fn);
+      else httpServer.on("upgrade", item.fn);
+    }
+  }
 }
 
 class PayloadTooLargeError extends Error {
@@ -698,36 +926,23 @@ export function attachToServer(
     sendErr(res, 404, ErrorCode.NOT_FOUND, "not found", "http.route", false, reqCtx);
   };
 
-  // Wrap existing (and subsequently added) 'request'/'upgrade' listeners so
-  // Express / Fastify / Koa / native servers coexist regardless of attach order.
-  const captureRawListeners = <T extends (...args: any[]) => void>(
-    event: "request" | "upgrade",
-  ): Array<WrappedListener<T>> => {
-    const raw = httpServer.rawListeners(event) as RawListenerFn[];
-    return raw.map((entry) => {
-      if (typeof entry.listener === "function") {
-        return { fn: entry.listener as T, once: true };
+  // Register this mount on a shared per-server dispatcher so stacked
+  // attachToServer instances can attach/detach in any order without corrupting
+  // sibling mounts or host 'request'/'upgrade' listeners.
+  const dispatcher = getOrCreateDispatcher(httpServer);
+  const mount: AttachedMount = {
+    detached: false,
+    tryHandleRequest(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+      const { subpath, fullPath, rawQuery } = extractSubpath(req.url);
+      if (
+        subpath === undefined ||
+        (subpath !== "/poll" &&
+          subpath !== "/reply" &&
+          subpath !== "/frames" &&
+          !subpath.startsWith("/file/"))
+      ) {
+        return false;
       }
-      return { fn: entry as T, once: false };
-    });
-  };
-
-  const existingListeners = captureRawListeners<
-    (req: http.IncomingMessage, res: http.ServerResponse) => void
-  >("request");
-  httpServer.removeAllListeners("request");
-
-  const requestHandler = ((req: http.IncomingMessage, res: http.ServerResponse): void => {
-    const reqBag = req as unknown as Record<symbol, boolean>;
-    const { subpath, fullPath, rawQuery } = extractSubpath(req.url);
-    if (
-      subpath !== undefined &&
-      (subpath === "/poll" ||
-        subpath === "/reply" ||
-        subpath === "/frames" ||
-        subpath.startsWith("/file/"))
-    ) {
-      reqBag[OPSLET_REQ_HANDLED] = true;
       handleHttpRequest(req, res, subpath, fullPath, rawQuery).catch((err) => {
         logWarn(hub.logger, "reverse HTTP request handler failed", {
           subpath,
@@ -746,128 +961,26 @@ export function attachToServer(
           res.destroy();
         }
       });
-      return;
-    }
-
-    if (existingListeners.length > 0) {
-      const snapshot = existingListeners.slice();
-      for (const item of snapshot) {
-        if (reqBag[OPSLET_REQ_HANDLED]) {
-          break;
-        }
-        const isAttach = Boolean((item.fn as RawListenerFn)[OPSLET_ATTACH_HANDLER]);
-        if (item.once) {
-          const idx = existingListeners.indexOf(item);
-          if (idx >= 0) existingListeners.splice(idx, 1);
-        }
-        if (!isAttach) {
-          reqBag[OPSLET_HOST_CALLED] = true;
-        }
-        item.fn.call(httpServer, req, res);
+      return true;
+    },
+    tryHandleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): boolean {
+      const { subpath } = extractSubpath(req.url);
+      if (subpath !== "/ws") {
+        return false;
       }
-    }
-
-    if (
-      !reqBag[OPSLET_REQ_HANDLED] &&
-      !reqBag[OPSLET_HOST_CALLED] &&
-      httpServer.rawListeners("request").includes(requestHandler) &&
-      !res.headersSent &&
-      !res.writableEnded &&
-      !res.destroyed
-    ) {
-      sendErr(res, 404, ErrorCode.NOT_FOUND, "not found");
-    }
-  }) as RawListenerFn;
-  requestHandler[OPSLET_ATTACH_HANDLER] = true;
-  httpServer.on("request", requestHandler);
-
-  const existingUpgradeListeners = captureRawListeners<
-    (req: http.IncomingMessage, socket: Duplex, head: Buffer) => void
-  >("upgrade");
-  httpServer.removeAllListeners("upgrade");
-
-  const upgradeHandler = ((req: http.IncomingMessage, socket: Duplex, head: Buffer): void => {
-    const reqBag = req as unknown as Record<symbol, boolean>;
-    const { subpath } = extractSubpath(req.url);
-    if (subpath !== "/ws") {
-      if (existingUpgradeListeners.length > 0) {
-        const snapshot = existingUpgradeListeners.slice();
-        for (const item of snapshot) {
-          if (reqBag[OPSLET_REQ_HANDLED]) {
-            break;
-          }
-          const isAttach = Boolean((item.fn as RawListenerFn)[OPSLET_ATTACH_HANDLER]);
-          if (item.once) {
-            const idx = existingUpgradeListeners.indexOf(item);
-            if (idx >= 0) existingUpgradeListeners.splice(idx, 1);
-          }
-          if (!isAttach) {
-            reqBag[OPSLET_HOST_CALLED] = true;
-          }
-          item.fn.call(httpServer, req, socket, head);
-        }
-      }
-      if (
-        !reqBag[OPSLET_REQ_HANDLED] &&
-        !reqBag[OPSLET_HOST_CALLED] &&
-        httpServer.rawListeners("upgrade").includes(upgradeHandler)
-      ) {
-        try {
-          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-        } catch {
-          // ignore write error on closing socket
-        }
-        socket.destroy();
-      }
-      return;
-    }
-
-    reqBag[OPSLET_REQ_HANDLED] = true;
-    const headerNodeId = (getSingleHeader(req, "x-node-id") ?? "").trim();
-    wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
-      handleWsClient(ws, headerNodeId).catch((err) => {
-        logWarn(hub.logger, "reverse WS handler failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        ws.terminate();
-      });
-    });
-  }) as RawListenerFn;
-  upgradeHandler[OPSLET_ATTACH_HANDLER] = true;
-  httpServer.on("upgrade", upgradeHandler);
-
-  let detaching = false;
-  const onNewListener = (event: string | symbol, listener: RawListenerFn): void => {
-    if (detaching || listener[OPSLET_ATTACH_HANDLER]) return;
-    if (event === "request" && listener !== requestHandler) {
-      queueMicrotask(() => {
-        if (detaching || !httpServer.rawListeners("request").includes(requestHandler)) return;
-        const raw = httpServer.rawListeners("request") as RawListenerFn[];
-        const match = raw.find((r) => r === listener || r.listener === listener);
-        if (!match) return;
-        const isOnce = match !== listener && match.listener === listener;
-        httpServer.off("request", listener);
-        existingListeners.push({
-          fn: listener as (req: http.IncomingMessage, res: http.ServerResponse) => void,
-          once: isOnce,
+      const headerNodeId = (getSingleHeader(req, "x-node-id") ?? "").trim();
+      wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+        handleWsClient(ws, headerNodeId).catch((err) => {
+          logWarn(hub.logger, "reverse WS handler failed", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+          ws.terminate();
         });
       });
-    } else if (event === "upgrade" && listener !== upgradeHandler) {
-      queueMicrotask(() => {
-        if (detaching || !httpServer.rawListeners("upgrade").includes(upgradeHandler)) return;
-        const raw = httpServer.rawListeners("upgrade") as RawListenerFn[];
-        const match = raw.find((r) => r === listener || r.listener === listener);
-        if (!match) return;
-        const isOnce = match !== listener && match.listener === listener;
-        httpServer.off("upgrade", listener);
-        existingUpgradeListeners.push({
-          fn: listener as (req: http.IncomingMessage, socket: Duplex, head: Buffer) => void,
-          once: isOnce,
-        });
-      });
-    }
+      return true;
+    },
   };
-  httpServer.on("newListener", onNewListener);
+  dispatcher.mounts.push(mount);
 
   const handleWsClient = async (ws: WebSocket, headerNodeId: string): Promise<void> => {
     const sendBinary = (buf: Buffer): Promise<void> =>
@@ -1155,26 +1268,18 @@ export function attachToServer(
     ws.on("error", onEnd);
   };
 
-  let detached = false;
-  const detach = async (): Promise<void> => {
-    if (detached) return;
-    detached = true;
-    detaching = true;
-    httpServer.off("newListener", onNewListener);
-    httpServer.off("request", requestHandler);
-    httpServer.off("upgrade", upgradeHandler);
-    for (const item of existingListeners) {
-      if (item.once) httpServer.once("request", item.fn);
-      else httpServer.on("request", item.fn);
-    }
-    for (const item of existingUpgradeListeners) {
-      if (item.once) httpServer.once("upgrade", item.fn);
-      else httpServer.on("upgrade", item.fn);
-    }
-    for (const client of wss.clients) {
-      client.terminate();
-    }
-    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  let detachPromise: Promise<void> | undefined;
+  const detach = (): Promise<void> => {
+    if (detachPromise) return detachPromise;
+    mount.detached = true;
+    detachMount(httpServer, dispatcher, mount);
+    detachPromise = (async () => {
+      for (const client of wss.clients) {
+        client.terminate();
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    })();
+    return detachPromise;
   };
 
   return {

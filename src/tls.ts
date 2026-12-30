@@ -20,7 +20,9 @@ export function buildNodeTlsOptions(tls?: TlsOptions): Record<string, unknown> {
     throw new Error("tls.cert and tls.key must be provided together");
   }
   const out: Record<string, unknown> = {};
-  if (tls.ca !== undefined) out.ca = tls.ca;
+  if (tls.ca !== undefined && tls.rejectUnauthorized !== false) {
+    out.ca = tls.ca;
+  }
   if (tls.cert !== undefined) out.cert = tls.cert;
   if (tls.key !== undefined) out.key = tls.key;
   if (tls.passphrase !== undefined) out.passphrase = tls.passphrase;

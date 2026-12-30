@@ -73,7 +73,7 @@ new DirectClient(
 
 - **`url`**：支持 `http://`、`https://`、`ws://`、`wss://`。
 - **`token`**：节点共享密钥（SK，必填）；HTTP 自动执行 `OPSLET-HMAC-SHA256` 双向签名与时钟偏差自愈，WS 自动执行二进制 2 步握手与外层安全记录层封装。
-- **`tls`**：可选 `TlsOptions`（`ca`、`cert`、`key`、`passphrase`、`rejectUnauthorized`、`servername`），作用于 `https://` 与 `wss://` 连接；`cert` 与 `key` 须成对提供。
+- **`tls`**：可选 `TlsOptions`（`ca`、`cert`、`key`、`passphrase`、`rejectUnauthorized`、`servername`），作用于 `https://` 与 `wss://` 连接；`cert` 与 `key` 须成对提供。`rejectUnauthorized: false` 优先级高于 `ca`：同时提供时会跳过服务端证书校验并忽略 `ca`。
 - 支持标准异步资源释放 `[Symbol.asyncDispose]()`（可配合 `await using client = new DirectClient(...)` 自动调用 `close()`）。
 - **`transport`**：
   - `"auto"`（默认）：`ws://`/`wss://` 地址仅使用 WebSocket；`http://`/`https://` 地址优先尝试 `<ws_base>/v1/ws`（升级超时 `min(timeoutMs, 10000)`ms、二进制鉴权握手超时 `min(timeoutMs, 5000)`ms），升级后二进制鉴权握手失败（含 `4401`、校验失败、超时或握手期间断连/出错）直接抛出 `OpsletError(ErrorCode.UNAUTHORIZED)`，其余建连/升级失败（含对纯 HTTP 受控端升级返回 `401`）自动降级至 HTTP。
@@ -247,7 +247,7 @@ const bridge = new MqttBridge(hub, "mqtt://127.0.0.1:1883", {
   clientId: "hub-01",     // 默认 "opslet-hub-<8位随机hex>"
   qos: 1,                 // 0 或 1，默认 1
   keepalive: 30,          // 秒，默认 30
-  tls: {                  // 可选：自定义 CA / mTLS 配置（用于 mqtts:// 或 wss://）
+  tls: {                  // 可选：自定义 CA / mTLS 配置（用于 mqtts:// 或 wss://；rejectUnauthorized: false 优先级高于 ca，同时提供时忽略 ca）
     // ca, cert, key, passphrase, rejectUnauthorized, servername
   },
   logger,                 // 可选诊断日志钩子（默认复用 hub.logger）

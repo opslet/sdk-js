@@ -73,7 +73,7 @@ new DirectClient(
 
 - **`url`**: Supports `http://`, `https://`, `ws://`, and `wss://`.
 - **`token`**: Node shared secret (SK, required). HTTP automatically performs bidirectional `OPSLET-HMAC-SHA256` signing and clock-skew self-healing; WS automatically performs the 2-step binary handshake and outer secure record-layer framing.
-- **`tls`**: Optional `TlsOptions` (`ca`, `cert`, `key`, `passphrase`, `rejectUnauthorized`, `servername`), applied to `https://` and `wss://` connections; `cert` and `key` must be provided as a pair.
+- **`tls`**: Optional `TlsOptions` (`ca`, `cert`, `key`, `passphrase`, `rejectUnauthorized`, `servername`), applied to `https://` and `wss://` connections; `cert` and `key` must be provided as a pair. `rejectUnauthorized: false` takes precedence over `ca`: when both are supplied, server certificate verification is skipped and `ca` is ignored.
 - Implements standard async disposal `[Symbol.asyncDispose]()` (supports `await using client = new DirectClient(...)` to automatically invoke `close()`).
 - **`transport`**:
   - `"auto"` (default): Uses WebSocket only for `ws://`/`wss://` URLs. For `http://`/`https://` URLs, tries `<ws_base>/v1/ws` first (upgrade timeout `min(timeoutMs, 10000)` ms, binary auth handshake timeout `min(timeoutMs, 5000)` ms). If the post-upgrade binary auth handshake fails (including `4401`, verification failure, timeout, or disconnect/error during handshake), throws `OpsletError(ErrorCode.UNAUTHORIZED)` directly; all other connection/upgrade failures (including HTTP `401` on upgrade against an HTTP-only agent) fall back to HTTP.
@@ -247,7 +247,7 @@ const bridge = new MqttBridge(hub, "mqtt://127.0.0.1:1883", {
   clientId: "hub-01",       // Default: "opslet-hub-<8 random hex chars>"
   qos: 1,                   // 0 or 1, default: 1
   keepalive: 30,            // Seconds, default: 30
-  tls: {                    // Optional: custom CA / mTLS options (for mqtts:// or wss://)
+  tls: {                    // Optional: custom CA / mTLS options (for mqtts:// or wss://; rejectUnauthorized: false takes precedence over and ignores ca)
     // ca, cert, key, passphrase, rejectUnauthorized, servername
   },
   logger,                   // Optional diagnostic logger hook (defaults to hub.logger)

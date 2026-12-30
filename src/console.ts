@@ -793,6 +793,120 @@ export class NodeHandle {
     };
   }
 
+  private async ensureStreamConnected(timeoutMs: number, op: string): Promise<void> {
+    const activeBefore = this.hub._getSession(this.session.nodeId);
+    if (activeBefore !== this.session) {
+      if (activeBefore && activeBefore.online && activeBefore.transportType === "http") {
+        throw new OpsletError(
+          ErrorCode.NOT_SUPPORTED,
+          "stream file transfer cannot resume after switching to reverse HTTP transport",
+          op,
+        );
+      }
+      throw new OpsletError(
+        ErrorCode.NOT_FOUND,
+        `node session no longer active: ${this.session.nodeId}`,
+        op,
+      );
+    }
+    if (this.session.online && this.session.transportType === "http") {
+      throw new OpsletError(
+        ErrorCode.NOT_SUPPORTED,
+        "stream file transfer cannot resume after switching to reverse HTTP transport",
+        op,
+      );
+    }
+
+    let current: NodeHandle | undefined;
+    if (!this.session.online || !this.session.sendFrameFn) {
+      current = await this.hub.waitForNode(this.session.nodeId, Math.min(30000, timeoutMs));
+    }
+
+    const activeAfter = this.hub._getSession(this.session.nodeId);
+    const resolved = current ? current.session : activeAfter;
+    if (
+      resolved?.transportType === "http" ||
+      (activeAfter === this.session && this.session.transportType === "http")
+    ) {
+      throw new OpsletError(
+        ErrorCode.NOT_SUPPORTED,
+        "stream file transfer cannot resume after switching to reverse HTTP transport",
+        op,
+      );
+    }
+    if (resolved !== this.session || activeAfter !== this.session) {
+      throw new OpsletError(
+        ErrorCode.NOT_FOUND,
+        `node session no longer active: ${this.session.nodeId}`,
+        op,
+      );
+    }
+    if (!this.session.online || !this.session.sendFrameFn) {
+      throw new OpsletError(
+        ErrorCode.INTERNAL_ERROR,
+        "node transport disconnected before stream transfer resumed",
+        op,
+      );
+    }
+  }
+
+  private async ensureReverseHttpConnected(timeoutMs: number, op: string): Promise<void> {
+    const activeBefore = this.hub._getSession(this.session.nodeId);
+    if (activeBefore !== this.session) {
+      if (activeBefore && activeBefore.online && activeBefore.transportType !== "http") {
+        throw new OpsletError(
+          ErrorCode.NOT_SUPPORTED,
+          "reverse HTTP file download cannot resume after switching to stream transport",
+          op,
+        );
+      }
+      throw new OpsletError(
+        ErrorCode.NOT_FOUND,
+        `node session no longer active: ${this.session.nodeId}`,
+        op,
+      );
+    }
+    if (this.session.online && this.session.transportType !== "http") {
+      throw new OpsletError(
+        ErrorCode.NOT_SUPPORTED,
+        "reverse HTTP file download cannot resume after switching to stream transport",
+        op,
+      );
+    }
+
+    let current: NodeHandle | undefined;
+    if (!this.session.online) {
+      current = await this.hub.waitForNode(this.session.nodeId, Math.min(30000, timeoutMs));
+    }
+
+    const activeAfter = this.hub._getSession(this.session.nodeId);
+    const resolved = current ? current.session : activeAfter;
+    if (
+      (resolved !== undefined && resolved.transportType !== "http") ||
+      (activeAfter === this.session && this.session.transportType !== "http")
+    ) {
+      throw new OpsletError(
+        ErrorCode.NOT_SUPPORTED,
+        "reverse HTTP file download cannot resume after switching to stream transport",
+        op,
+      );
+    }
+    if (resolved !== this.session || activeAfter !== this.session) {
+      throw new OpsletError(
+        ErrorCode.NOT_FOUND,
+        `node session no longer active: ${this.session.nodeId}`,
+        op,
+      );
+    }
+    if (!this.session.online) {
+      throw new OpsletError(
+        ErrorCode.INTERNAL_ERROR,
+        "node transport disconnected before reverse HTTP transfer resumed",
+        op,
+      );
+    }
+  }
+
   private async putFileStream(
     localSrc: FileSource,
     remotePath: string,
@@ -838,11 +952,7 @@ export class NodeHandle {
         sendEvent: (op, d) => this.hub._sendEvent(this.session, op, d),
         sendFileAbort: (xferId, streamId, reason, rid) =>
           this.hub._sendFileAbort(this.session, xferId, streamId, reason, rid),
-        ensureConnected: async () => {
-          if (!this.session.online || !this.session.sendFrameFn) {
-            await this.hub.waitForNode(this.session.nodeId, Math.min(30000, ackTimeoutMs));
-          }
-        },
+        ensureConnected: () => this.ensureStreamConnected(ackTimeoutMs, "file.put"),
       },
     );
   }
@@ -890,8 +1000,10 @@ export class NodeHandle {
         sendFileAbort: (xferId, streamId, reason, rid) =>
           this.hub._sendFileAbort(this.session, xferId, streamId, reason, rid),
         ensureConnected: async () => {
-          if (!this.session.online || (isStreamTransport && !this.session.sendFrameFn)) {
-            await this.hub.waitForNode(this.session.nodeId, Math.min(30000, idleTimeoutMs));
+          if (isStreamTransport) {
+            await this.ensureStreamConnected(idleTimeoutMs, "file.get");
+          } else {
+            await this.ensureReverseHttpConnected(idleTimeoutMs, "file.get");
           }
         },
       },
@@ -1044,6 +1156,11 @@ export class ConsoleHub {
 
   listNodes(): NodeHandle[] {
     return Array.from(this.sessions.values()).map((s) => new NodeHandle(this, s));
+  }
+
+  /** @internal */
+  _getSession(nodeId: string): NodeSession | undefined {
+    return this.sessions.get(nodeId);
   }
 
   getNode(nodeId: string): NodeHandle {

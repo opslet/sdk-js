@@ -17,6 +17,7 @@ import {
   AtomicFileWriter,
   ConsoleHub,
   DirectClient,
+  encodeFrame,
   ErrorCode,
   FLAG_EOF,
   FLAG_ERR,
@@ -596,6 +597,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       assert.equal(wsSess.pendingMsgs.length, 1);
       assert.equal(wsSess.pendingMsgs[0].op, "file.abort");
       assert.equal(wsSess.pendingMsgs[0].data.resume_id, "res-put-fb-1");
+      assert.equal(wsSess.pendingMsgs.length, 0);
       assert.equal(wsSess.streamSenders.size, 0);
       assert.equal(wsSess.pendingRpcs.size, 0);
     }
@@ -661,6 +663,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
       assert.equal(reg.session.pendingMsgs.length, 1);
       assert.equal(reg.session.pendingMsgs[0].op, "file.abort");
       assert.equal(reg.session.pendingMsgs[0].data.resume_id, "res-put-fb-2");
+      assert.equal(reg.session.pendingMsgs.length, 0);
       assert.equal(reg.session.streamSenders.size, 0);
     }
 
@@ -969,7 +972,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
           await new Promise((r) => setTimeout(r, 10));
         }
         if (stopDriver) return;
-        hub.removeNode("node-replaced-wait");
+        await hub.removeNode("node-replaced-wait");
         await hub.registerWsConnection(
           "node-replaced-wait",
           async (text) => {
@@ -1018,7 +1021,7 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
             });
           } else if (env.type === "event" && env.op === "file.seg.hash") {
             queueMicrotask(() => {
-              hub.removeNode("node-removed-early");
+              void hub.removeNode("node-removed-early");
             });
           }
         },
@@ -1030,6 +1033,58 @@ test("stream putFile and getFile fail fast with NOT_SUPPORTED on reverse HTTP fa
         (err) => err instanceof OpsletError && err.code === ErrorCode.NOT_FOUND,
       );
       assert.equal(initCount2, 1);
+    }
+
+    // 7. Reverse HTTP getFile -> WS switch fails fast with NOT_SUPPORTED (avoids ACK-less stream stall)
+    {
+      await hub.handleHttpPoll("node-http-to-ws", { node: { node_id: "node-http-to-ws" } });
+      const node = hub.getNode("node-http-to-ws");
+      const sess = hub["sessions"].get("node-http-to-ws");
+      let wsInitCount = 0;
+      let stopDriver = false;
+
+      const driveSwitch = (async () => {
+        while (!stopDriver && sess.pendingMsgs.length === 0) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        if (stopDriver) return;
+        const req1 = sess.popHttpMsgs()[0];
+        await hub.handleHttpReply("node-http-to-ws", {
+          node_id: "node-http-to-ws",
+          messages: [
+            makeRespOkEnvelope(req1.id, "file.get.init", {
+              xfer_id: "x-http-to-ws-1",
+              stream_id: 730,
+              size: 1024,
+              chunk_size: 32768,
+              window: 4,
+            }),
+          ],
+        });
+        await hub.registerWsConnection(
+          "node-http-to-ws",
+          async (text) => {
+            const env = parseEnvelope(text);
+            if (env.type === "req" && env.op === "file.get.init") {
+              wsInitCount += 1;
+            }
+          },
+          async () => {},
+        );
+      })();
+
+      try {
+        await assert.rejects(
+          () => node.getFile("/tmp/h2w.bin", path.join(tmpDir, "h2w.bin"), { timeoutMs: 150 }),
+          (err) => err instanceof OpsletError && err.code === ErrorCode.NOT_SUPPORTED,
+        );
+      } finally {
+        stopDriver = true;
+        await driveSwitch;
+      }
+      assert.equal(wsInitCount, 0);
+      assert.equal(sess.transportType, "ws");
+      assert.equal(sess.streamReceivers.size, 0);
     }
   } finally {
     await hub.close();
